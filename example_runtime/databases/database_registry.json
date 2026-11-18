@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "default_genome": "hg38",
+  "genomes": {
+    "hg38": {
+      "fasta": "auxillary/OPTIONAL_hg38.fa",
+      "fasta_index": "auxillary/OPTIONAL_hg38.fa.fai",
+      "chrom_sizes": "auxillary/hg38.fa.sizes",
+      "gap_annotation": "auxillary/OPTIONAL_hg38.gaps.bed",
+      "gene_index": "auxillary/gencode.v49.genes.tsv",
+      "rsid_lookup": "auxillary/OPTIONAL_rsid_coordinates.parquet"
+    }
+  },
+  "application_resources": {
+    "motif_jaspar": "../../assets/motifs/JASPAR2024_CORE_vertebrates_non-redundant.jaspar",
+    "motif_meme": "../../assets/motifs/JASPAR2024_CORE_vertebrates_non-redundant.meme",
+    "tcga_expression": "auxillary/OPTIONAL_TCGA_expression.parquet",
+    "tcga_survival": "auxillary/OPTIONAL_TCGA_survival.tsv"
+  },
+  "databases": [
+    {
+      "id": "tcga_atac",
+      "label": "TCGA ATAC",
+      "genome": "hg38",
+      "bedxp2": "bedxp/tcga_atac.500bp.bedxp2",
+      "tracks": "database_track_exports/tcga_atac.tracks.csv",
+      "metadata": "database_track_exports/tcga_atac.metadata.csv",
+      "annotation": "database_track_exports/tcga_atac.annotation.csv",
+      "context": "Cancer",
+      "assay": "Chromatin accessibility",
+      "reference_type": "Tumors",
+      "defaults": {
+        "target_factor": "ATAC",
+        "grouping_annotation": "cancer_type",
+        "min_samples_per_factor_label": 1,
+        "min_samples_per_row": 1
+      }
+    },
+    {
+      "id": "sclc_cell_line",
+      "label": "SCLC (cell line H3K27ac)",
+      "genome": "hg38",
+      "bedxp2": "bedxp/sclc_cell_line.500bp.bedxp2",
+      "tracks": "database_track_exports/sclc_cell_line.tracks.csv",
+      "metadata": "database_track_exports/sclc_cell_line.metadata.csv",
+      "annotation": "database_track_exports/sclc_cell_line.annotation.csv",
+      "context": "Cancer",
+      "assay": "Histone modification",
+      "reference_type": "Cell lines",
+      "defaults": {
+        "target_factor": "H3K27ac",
+        "grouping_annotation": "Subtype",
+        "min_samples_per_factor_label": 1,
+        "min_samples_per_row": 1
+      }
+    },
+    {
+      "id": "nci_60_cell_line",
+      "label": "NCI-60 (cell line)",
+      "genome": "hg38",
+      "bedxp2": "bedxp/nci_60_cell_line.500bp.bedxp2",
+      "tracks": "database_track_exports/nci_60_cell_line.tracks.csv",
+      "metadata": "database_track_exports/nci_60_cell_line.metadata.csv",
+      "annotation": "database_track_exports/nci_60_cell_line.annotation.csv",
+      "context": "Cancer",
+      "assay": "Histone modification",
+      "reference_type": "Cell lines",
+      "defaults": {
+        "grouping_annotation": "OncoTree1",
+        "min_samples_per_factor_label": 1,
+        "min_samples_per_row": 1
+      }
+    },
+    {
+      "id": "fetal_lung",
+      "label": "Fetal Lung scATAC",
+      "genome": "hg38",
+      "bedxp2": "bedxp/fetal_lung.500bp.bedxp2",
+      "tracks": "database_track_exports/fetal_lung.tracks.csv",
+      "metadata": "database_track_exports/fetal_lung.metadata.csv",
+      "annotation": "database_track_exports/fetal_lung.annotation.csv",
+      "context": "Normal / developmental",
+      "assay": "Chromatin accessibility",
+      "reference_type": "Developmental tissue",
+      "defaults": {
+        "target_factor": "ATAC",
+        "grouping_annotation": "cell_type",
+        "min_samples_per_factor_label": 1,
+        "min_samples_per_row": 1
+      }
+    }
+  ]
+}

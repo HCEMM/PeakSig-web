@@ -1,0 +1,236 @@
+"""Normalize variant-oriented query inputs into hg38 BED records."""
+
+from __future__ import annotations
+
+import gzip
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import pyarrow.compute as pc
+import pyarrow.dataset as ds
+
+
+class VariantInputError(ValueError):
+    """Raised when a query input cannot be converted into valid hg38 intervals."""
+
+
+@dataclass(frozen=True)
+class NormalizedQuery:
+    bed_bytes: bytes
+    records: tuple[dict[str, object], ...]
+    source_format: str
+    warning: str | None = None
+
+
+def _normalise_chromosome(value: str) -> str:
+    chromosome = str(value).strip()
+    if not chromosome:
+        raise VariantInputError("A variant record has an empty chromosome value.")
+    if chromosome.lower().startswith("chr"):
+        chromosome = chromosome[3:]
+    if chromosome.upper() in {"M", "MT"}:
+        chromosome = "M"
+    return f"chr{chromosome}"
+
+
+def _decode_upload(file_name: str, content: bytes) -> str:
+    try:
+        payload = gzip.decompress(content) if file_name.lower().endswith(".gz") else content
+        return payload.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise VariantInputError(f"Could not read {file_name} as a UTF-8 text file.") from exc
+
+
+def _bed_bytes(records: Iterable[dict[str, object]]) -> bytes:
+    lines = [
+        f"{record['chrom']}\t{int(record['start'])}\t{int(record['end'])}\t{record['name']}"
+        for record in records
+    ]
+    return (("\n".join(lines) + "\n") if lines else "").encode("utf-8")
+
+
+def parse_rsid_text(text: str) -> tuple[int, ...]:
+    """Extract unique numeric rsIDs from pasted, CSV, TSV, or whitespace text."""
+    identifiers: list[int] = []
+    seen: set[int] = set()
+    for token in re.split(r"[\s,;]+", text):
+        cleaned = token.strip().strip('"\'').lower()
+        match = re.fullmatch(r"(?:rs)?(\d+)", cleaned)
+        if not match:
+            continue
+        numeric_id = int(match.group(1))
+        if numeric_id not in seen:
+            seen.add(numeric_id)
+            identifiers.append(numeric_id)
+    if not identifiers:
+        raise VariantInputError(
+            "No valid dbSNP identifiers were found. Use values such as rs775809821, "
+            "separated by new lines, spaces, commas, or semicolons."
+        )
+    return tuple(identifiers)
+
+
+def rsids_to_bed(
+    text: str,
+    parquet_path: str | Path,
+    *,
+    upstream_bp: int = 25,
+    downstream_bp: int = 25,
+) -> NormalizedQuery:
+    """Resolve dbSNP identifiers and expand their hg38 BED intervals."""
+    if upstream_bp < 0 or downstream_bp < 0:
+        raise VariantInputError("rsID coordinate expansion values cannot be negative.")
+    identifiers = parse_rsid_text(text)
+    lookup_path = Path(parquet_path)
+    if not lookup_path.is_file():
+        raise VariantInputError("The bundled dbSNP coordinate lookup is unavailable.")
+
+    try:
+        dataset = ds.dataset(lookup_path, format="parquet")
+        table = dataset.to_table(
+            columns=["rsid", "chr", "start", "end"],
+            filter=pc.field("rsid").isin(list(identifiers)),
+        )
+    except Exception as exc:
+        raise VariantInputError(f"Could not query the dbSNP coordinate lookup: {exc}") from exc
+
+    matches: dict[int, list[tuple[str, int, int]]] = {}
+    for numeric_id, chrom, start, end in zip(
+        table["rsid"].to_pylist(),
+        table["chr"].to_pylist(),
+        table["start"].to_pylist(),
+        table["end"].to_pylist(),
+    ):
+        matches.setdefault(int(numeric_id), []).append((str(chrom), int(start), int(end)))
+
+    records: list[dict[str, object]] = []
+    missing: list[str] = []
+    for numeric_id in identifiers:
+        resolved = matches.get(numeric_id, [])
+        if not resolved:
+            missing.append(f"rs{numeric_id}")
+            continue
+        for chrom, original_start, original_end in resolved:
+            records.append(
+                {
+                    "chrom": _normalise_chromosome(chrom),
+                    "start": max(0, original_start - int(upstream_bp)),
+                    "end": original_end + int(downstream_bp),
+                    "name": f"rs{numeric_id}",
+                    "original_start": original_start,
+                    "original_end": original_end,
+                    "upstream_bp": int(upstream_bp),
+                    "downstream_bp": int(downstream_bp),
+                }
+            )
+
+    if not records:
+        raise VariantInputError(
+            "None of the supplied dbSNP identifiers were found in the bundled hg38 lookup."
+        )
+    warning = None
+    if missing:
+        preview = ", ".join(missing[:10])
+        suffix = "" if len(missing) <= 10 else f" and {len(missing) - 10:,} more"
+        warning = (
+            f"{len(missing):,} of {len(identifiers):,} unique rsIDs were not found in the "
+            f"dbSNP build: {preview}{suffix}."
+        )
+    return NormalizedQuery(
+        bed_bytes=_bed_bytes(records),
+        records=tuple(records),
+        source_format="dbSNP rsIDs",
+        warning=warning,
+    )
+
+
+def vcf_to_bed(file_name: str, content: bytes) -> NormalizedQuery:
+    """Convert VCF records to BED intervals using the 1-based VCF POS and REF span."""
+    text = _decode_upload(file_name, content)
+    reference_headers: list[str] = []
+    records: list[dict[str, object]] = []
+
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("##reference="):
+            reference_headers.append(line.split("=", 1)[1].strip())
+            continue
+        if line.startswith("#"):
+            continue
+
+        fields = raw_line.split("\t")
+        if len(fields) < 5:
+            fields = raw_line.split()
+        if len(fields) < 5:
+            raise VariantInputError(
+                f"VCF line {line_number} requires CHROM, POS, ID, REF, and ALT columns."
+            )
+
+        chrom_raw, pos_raw, variant_id, ref, alt = fields[:5]
+        try:
+            pos_1_based = int(pos_raw)
+        except ValueError as exc:
+            raise VariantInputError(f"VCF line {line_number} has a non-integer POS value.") from exc
+        if pos_1_based < 1:
+            raise VariantInputError(f"VCF line {line_number} has POS < 1.")
+
+        chrom = _normalise_chromosome(chrom_raw)
+        start = pos_1_based - 1
+        ref_span = max(1, len(ref))
+        if alt.startswith("<") and len(fields) > 7:
+            end_match = re.search(r"(?:^|;)END=(\d+)(?:;|$)", fields[7])
+            end = int(end_match.group(1)) if end_match else start + ref_span
+        else:
+            end = start + ref_span
+        if end <= start:
+            end = start + 1
+
+        name = variant_id if variant_id not in {"", "."} else f"{chrom}:{pos_1_based}:{ref}>{alt}"
+        records.append(
+            {
+                "chrom": chrom,
+                "start": start,
+                "end": end,
+                "name": name,
+                "ref": ref,
+                "alt": alt,
+                "filter": fields[6] if len(fields) > 6 else ".",
+            }
+        )
+
+    if not records:
+        raise VariantInputError("The VCF contains no variant records.")
+
+    reference_text = " ".join(reference_headers).lower()
+    if any(marker in reference_text for marker in ("grch37", "hg19")):
+        raise VariantInputError("The VCF header identifies GRCh37/hg19; hg38 coordinates are required.")
+    warning = None
+    if not reference_headers:
+        warning = "The VCF does not declare its reference assembly. PeakSig assumes that its coordinates are hg38."
+
+    return NormalizedQuery(
+        bed_bytes=_bed_bytes(records),
+        records=tuple(records),
+        source_format="VCF",
+        warning=warning,
+    )
+
+
+def normalize_uploaded_query(file_name: str, content: bytes) -> NormalizedQuery:
+    """Return BED bytes for a BED-like or VCF upload."""
+    lower_name = file_name.lower()
+    if lower_name.endswith((".vcf", ".vcf.gz")):
+        return vcf_to_bed(file_name, content)
+    if lower_name.endswith(".gz"):
+        raise VariantInputError("Only gzip-compressed VCF files are accepted; upload BED-like files uncompressed.")
+    if not content.strip():
+        raise VariantInputError("The uploaded coordinate file is empty.")
+    return NormalizedQuery(
+        bed_bytes=content,
+        records=tuple(),
+        source_format="BED-like",
+    )

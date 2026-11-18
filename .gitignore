@@ -1,0 +1,11 @@
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.streamlit/secrets.toml
+example_runtime/databases/bedxp/
+example_runtime/databases/database_track_exports/
+example_runtime/databases/auxillary/
+example_runtime/databases/build_manifest.json
+results/

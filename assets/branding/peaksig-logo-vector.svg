@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
+  <title id="title">PeakSig logo</title>
+  <desc id="desc">Genomic signal peaks beneath a mountain-like peak, followed by the PeakSig wordmark.</desc>
+
+  <!-- Flat vector mark: no gradients, masks, filters, or raster elements. -->
+  <g id="mark" transform="translate(24 25)">
+    <!-- Mountain / peak silhouette. -->
+    <path
+      d="M30 238 L91 151 L124 177 L174 94 L216 154 L244 132 L302 238"
+      fill="none"
+      stroke="#27679D"
+      stroke-width="22"
+      stroke-linecap="butt"
+      stroke-linejoin="miter"
+      stroke-miterlimit="8"
+    />
+
+    <!-- Genomic signal profile. -->
+    <path
+      d="M30 258 C55 258 66 247 77 219 C87 193 101 187 113 219 C124 246 134 258 154 258 Z"
+      fill="#3B82C4"
+    />
+    <path
+      d="M118 258 C143 258 151 226 160 178 C168 133 182 127 191 178 C200 227 209 258 234 258 Z"
+      fill="#EF3F43"
+    />
+    <path
+      d="M200 258 C222 258 232 247 243 219 C253 193 267 187 279 219 C290 246 299 258 316 258 Z"
+      fill="#3B82C4"
+    />
+
+    <!-- Minimal genomic coordinate track. -->
+    <path d="M30 258 H316" stroke="#27679D" stroke-width="10" stroke-linecap="round" />
+    <path
+      d="M58 258 V278 M96 258 V278 M134 258 V278 M172 258 V278 M210 258 V278 M248 258 V278 M286 258 V278"
+      stroke="#27679D"
+      stroke-width="8"
+      stroke-linecap="round"
+    />
+    <path d="M42 282 H304" stroke="#27679D" stroke-width="9" stroke-linecap="round" />
+  </g>
+
+  <!-- Recommended wordmark: blue is the primary brand color; red highlights signal. -->
+  <text
+    x="375"
+    y="242"
+    font-family="Inter, Avenir Next, Helvetica Neue, Arial, sans-serif"
+    font-size="176"
+    font-weight="800"
+    letter-spacing="-9"
+  >
+    <tspan fill="#27679D">Peak</tspan><tspan fill="#EF3F43">Sig</tspan>
+  </text>
+</svg>

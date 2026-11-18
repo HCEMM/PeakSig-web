@@ -1,0 +1,183 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="910" viewBox="0 50 1600 910"
+     role="img" aria-labelledby="title description">
+  <title id="title">Choose your PeakSig workflow</title>
+  <desc id="description">A visual guide linking common genomic inputs to the eight PeakSig analysis pages.</desc>
+  <defs>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="5" stdDeviation="8" flood-color="#205B86" flood-opacity="0.10"/>
+    </filter>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#3B82C4"/>
+    </marker>
+    <linearGradient id="heat" x1="0" x2="1" y1="0" y2="1">
+      <stop offset="0" stop-color="#EAF4FB"/>
+      <stop offset="0.5" stop-color="#73B7E3"/>
+      <stop offset="1" stop-color="#205B86"/>
+    </linearGradient>
+    <style>
+      .font { font-family: Inter, "Helvetica Neue", Arial, sans-serif; }
+      .headline { font-size: 45px; font-weight: 760; fill: #111827; letter-spacing: -0.7px; }
+      .subhead { font-size: 21px; font-weight: 450; fill: #5B6573; }
+      .section { font-size: 15px; font-weight: 800; fill: #27679D; letter-spacing: 2.2px; }
+      .tag { font-size: 13px; font-weight: 800; fill: #27679D; letter-spacing: 1px; }
+      .tag-teal { fill: #24745F; }
+      .tag-purple { fill: #673584; }
+      .card-title { font-size: 25px; font-weight: 760; fill: #111827; letter-spacing: -0.25px; }
+      .card-copy { font-size: 17px; font-weight: 450; fill: #526171; }
+      .utility-title { font-size: 22px; font-weight: 740; fill: #111827; }
+      .utility-copy { font-size: 16px; font-weight: 450; fill: #526171; }
+      .small { font-size: 15px; font-weight: 650; fill: #5B6573; }
+      .stroke-blue { stroke: #3B82C4; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+      .stroke-red { stroke: #EF3F43; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+      .stroke-teal { stroke: #2F8B72; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+      .stroke-purple { stroke: #7A5BA7; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="960" fill="#FFFFFF"/>
+
+  <!-- Header -->
+  <g class="font">
+    <rect x="64" y="52" width="10" height="86" rx="5" fill="#EF3F43"/>
+    <text x="98" y="94" class="headline">Which PeakSig workflow should I use?</text>
+    <text x="100" y="128" class="subhead">Start with the data you have. Each page answers a different regulatory question.</text>
+    <rect x="1135" y="60" width="401" height="66" rx="18" fill="#F0F7FC" stroke="#D8E7F2" stroke-width="2"/>
+    <text x="1162" y="87" class="section">QUICK RULE</text>
+    <text x="1162" y="111" class="small">regions → enrichment · matrices → patterns</text>
+  </g>
+
+  <!-- Main workflow label -->
+  <g class="font">
+    <text x="64" y="182" class="section">ANALYSIS WORKFLOWS</text>
+    <line x1="304" y1="176" x2="1536" y2="176" stroke="#D8E7F2" stroke-width="2"/>
+  </g>
+
+  <!-- Card 1: Reference Enrichment -->
+  <g class="font" filter="url(#shadow)">
+    <rect x="64" y="210" width="472" height="210" rx="22" fill="#FFFFFF" stroke="#BFDCEC" stroke-width="2"/>
+    <rect x="64" y="210" width="9" height="210" rx="4.5" fill="#3B82C4"/>
+    <rect x="91" y="234" width="260" height="30" rx="15" fill="#EAF4FB"/>
+    <text x="108" y="254" class="tag">ONE OR MORE REGION SETS</text>
+    <rect x="91" y="283" width="103" height="109" rx="18" fill="#F0F7FC"/>
+    <line x1="111" y1="306" x2="160" y2="306" class="stroke-blue"/>
+    <line x1="121" y1="327" x2="176" y2="327" class="stroke-red"/>
+    <line x1="106" y1="348" x2="146" y2="348" class="stroke-blue"/>
+    <path d="M116 374 C129 357,143 388,158 367 C167 356,177 361,184 349" class="stroke-teal"/>
+    <text x="220" y="307" class="card-title">Reference Enrichment</text>
+    <text x="220" y="341" class="card-copy">Which factors, tissues or</text>
+    <text x="220" y="365" class="card-copy">cell types overlap my regions?</text>
+    <line x1="220" y1="386" x2="491" y2="386" stroke="#D8E7F2" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  </g>
+
+  <!-- Card 2: Gene-Centric Enrichment -->
+  <g class="font" filter="url(#shadow)">
+    <rect x="564" y="210" width="472" height="210" rx="22" fill="#FFFFFF" stroke="#BFDCEC" stroke-width="2"/>
+    <rect x="564" y="210" width="9" height="210" rx="4.5" fill="#3B82C4"/>
+    <rect x="591" y="234" width="120" height="30" rx="15" fill="#EAF4FB"/>
+    <text x="608" y="254" class="tag">GENE LIST</text>
+    <rect x="591" y="283" width="103" height="109" rx="18" fill="#F0F7FC"/>
+    <text x="608" y="313" style="font: 800 15px Inter,Arial,sans-serif; fill:#27679D">ASCL1</text>
+    <text x="608" y="337" style="font: 800 15px Inter,Arial,sans-serif; fill:#27679D">INSM1</text>
+    <text x="608" y="361" style="font: 800 15px Inter,Arial,sans-serif; fill:#27679D">CHGA</text>
+    <path d="M608 375 H677" class="stroke-red"/>
+    <text x="720" y="307" class="card-title">Gene-Centric Enrichment</text>
+    <text x="720" y="341" class="card-copy">Which epigenetic programs</text>
+    <text x="720" y="365" class="card-copy">occur near my genes?</text>
+    <line x1="720" y1="386" x2="991" y2="386" stroke="#D8E7F2" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  </g>
+
+  <!-- Card 3: Locus Explorer -->
+  <g class="font" filter="url(#shadow)">
+    <rect x="1064" y="210" width="472" height="210" rx="22" fill="#FFFFFF" stroke="#BFDCEC" stroke-width="2"/>
+    <rect x="1064" y="210" width="9" height="210" rx="4.5" fill="#3B82C4"/>
+    <rect x="1091" y="234" width="175" height="30" rx="15" fill="#EAF4FB"/>
+    <text x="1108" y="254" class="tag">ONE COORDINATE</text>
+    <rect x="1091" y="283" width="103" height="109" rx="18" fill="#F0F7FC"/>
+    <line x1="1108" y1="337" x2="1176" y2="337" stroke="#8A98A8" stroke-width="3"/>
+    <rect x="1131" y="327" width="17" height="20" rx="3" fill="#EF3F43" opacity="0.8"/>
+    <circle cx="1156" cy="319" r="18" fill="none" stroke="#3B82C4" stroke-width="5"/>
+    <line x1="1169" y1="332" x2="1183" y2="346" class="stroke-blue"/>
+    <text x="1220" y="307" class="card-title">Locus Explorer</text>
+    <text x="1220" y="341" class="card-copy">What binds or is active</text>
+    <text x="1220" y="365" class="card-copy">at this coordinate?</text>
+    <line x1="1220" y1="386" x2="1491" y2="386" stroke="#D8E7F2" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  </g>
+
+  <!-- Card 4: Pattern Enrichment -->
+  <g class="font" filter="url(#shadow)">
+    <rect x="64" y="448" width="472" height="210" rx="22" fill="#FFFFFF" stroke="#BFE1D7" stroke-width="2"/>
+    <rect x="64" y="448" width="9" height="210" rx="4.5" fill="#2F8B72"/>
+    <rect x="91" y="472" width="195" height="30" rx="15" fill="#EAF6F2"/>
+    <text x="108" y="492" class="tag tag-teal">MULTIPLE BED FILES</text>
+    <rect x="91" y="521" width="103" height="109" rx="18" fill="#F0FAF7"/>
+    <g fill="#2F8B72">
+      <rect x="109" y="541" width="20" height="20" rx="3" opacity="0.25"/><rect x="133" y="541" width="20" height="20" rx="3" opacity="0.9"/><rect x="157" y="541" width="20" height="20" rx="3" opacity="0.25"/>
+      <rect x="109" y="565" width="20" height="20" rx="3" opacity="0.9"/><rect x="133" y="565" width="20" height="20" rx="3" opacity="0.9"/><rect x="157" y="565" width="20" height="20" rx="3" opacity="0.25"/>
+      <rect x="109" y="589" width="20" height="20" rx="3" opacity="0.25"/><rect x="133" y="589" width="20" height="20" rx="3" opacity="0.25"/><rect x="157" y="589" width="20" height="20" rx="3" opacity="0.9"/>
+    </g>
+    <text x="220" y="545" class="card-title">Pattern Enrichment</text>
+    <text x="220" y="579" class="card-copy">Which shared binary peak</text>
+    <text x="220" y="603" class="card-copy">patterns occur across samples?</text>
+    <line x1="220" y1="624" x2="491" y2="624" stroke="#CFE8E0" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  </g>
+
+  <!-- Card 5: Pseudobulk -->
+  <g class="font" filter="url(#shadow)">
+    <rect x="564" y="448" width="472" height="210" rx="22" fill="#FFFFFF" stroke="#BFE1D7" stroke-width="2"/>
+    <rect x="564" y="448" width="9" height="210" rx="4.5" fill="#2F8B72"/>
+    <rect x="591" y="472" width="220" height="30" rx="15" fill="#EAF6F2"/>
+    <text x="608" y="492" class="tag tag-teal">QUANTITATIVE MATRIX</text>
+    <rect x="591" y="521" width="103" height="109" rx="18" fill="#F0FAF7"/>
+    <rect x="610" y="541" width="16" height="68" fill="url(#heat)"/><rect x="630" y="541" width="16" height="68" fill="url(#heat)" opacity="0.75"/><rect x="650" y="541" width="16" height="68" fill="url(#heat)" opacity="0.55"/>
+    <path d="M608 616 C623 598,638 621,652 598 C663 581,674 589,681 572" class="stroke-red"/>
+    <text x="720" y="545" class="card-title">[Pseudo]bulk Profiling</text>
+    <text x="720" y="579" class="card-copy">Which graded accessibility</text>
+    <text x="720" y="603" class="card-copy">profiles define my groups?</text>
+    <line x1="720" y1="624" x2="991" y2="624" stroke="#CFE8E0" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  </g>
+
+  <!-- Card 6: Epigenetic Context -->
+  <g class="font" filter="url(#shadow)">
+    <rect x="1064" y="448" width="472" height="210" rx="22" fill="#FFFFFF" stroke="#D9CCE5" stroke-width="2"/>
+    <rect x="1064" y="448" width="9" height="210" rx="4.5" fill="#7A5BA7"/>
+    <rect x="1091" y="472" width="185" height="30" rx="15" fill="#F3EEF7"/>
+    <text x="1108" y="492" class="tag tag-purple">LOCI · SNPs · GWAS</text>
+    <rect x="1091" y="521" width="103" height="109" rx="18" fill="#F8F4FA"/>
+    <g fill="#7A5BA7"><circle cx="1115" cy="548" r="5"/><circle cx="1140" cy="566" r="5"/><circle cx="1168" cy="547" r="5"/><circle cx="1122" cy="592" r="5"/><circle cx="1160" cy="603" r="5"/></g>
+    <path d="M1107 615 H1180 M1132 536 V617" stroke="#D9CCE5" stroke-width="2"/>
+    <path d="M1144 604 L1157 588 L1174 594" class="stroke-red"/>
+    <text x="1220" y="545" class="card-title" style="font-size:23px">Epigenetic Context Explorer</text>
+    <text x="1220" y="579" class="card-copy">Which loci are target-specific—</text>
+    <text x="1220" y="603" class="card-copy">and which TFs co-localize?</text>
+    <line x1="1220" y1="624" x2="1491" y2="624" stroke="#E5DCEC" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  </g>
+
+  <!-- Utilities -->
+  <g class="font">
+    <text x="64" y="716" class="section">UTILITIES &amp; DATA</text>
+    <line x1="237" y1="710" x2="1536" y2="710" stroke="#D8E7F2" stroke-width="2"/>
+
+    <g filter="url(#shadow)">
+      <rect x="64" y="745" width="724" height="137" rx="21" fill="#FFFFFF" stroke="#D8E7F2" stroke-width="2"/>
+      <rect x="89" y="770" width="88" height="88" rx="18" fill="#F0F2F6"/>
+      <text x="105" y="806" style="font:800 15px Inter,Arial,sans-serif; fill:#526171">hg19</text>
+      <path d="M105 825 H159" stroke="#3B82C4" stroke-width="4" marker-end="url(#arrow-blue)"/>
+      <text x="106" y="850" style="font:800 15px Inter,Arial,sans-serif; fill:#27679D">hg38</text>
+      <text x="203" y="802" class="utility-title">Genome Build Conversion</text>
+      <text x="203" y="833" class="utility-copy">Move BED coordinates between supported genome builds.</text>
+    </g>
+
+    <g filter="url(#shadow)">
+      <rect x="812" y="745" width="724" height="137" rx="21" fill="#FFFFFF" stroke="#D8E7F2" stroke-width="2"/>
+      <rect x="837" y="770" width="88" height="88" rx="18" fill="#F0F7FC"/>
+      <path d="M852 840 L867 821 L880 828 L897 795 L911 807" class="stroke-blue"/>
+      <circle cx="897" cy="795" r="5" fill="#EF3F43"/>
+      <text x="951" y="802" class="utility-title">TCGA Expression Explorer</text>
+      <text x="951" y="833" class="utility-copy">Explore gene expression and survival across TCGA cohorts.</text>
+    </g>
+
+    <rect x="440" y="910" width="720" height="34" rx="17" fill="#F7FAFC" stroke="#D8E7F2"/>
+    <text x="800" y="932" text-anchor="middle" class="small">Still unsure? Open Manual &amp; tutorials for worked examples and input guidance.</text>
+  </g>
+</svg>

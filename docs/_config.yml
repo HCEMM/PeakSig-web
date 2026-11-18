@@ -1,0 +1,4 @@
+title: PeakSig Website
+description: Streamlit interface for PeakSig genomic-region enrichment and annotation
+theme: jekyll-theme-minimal
+show_downloads: true

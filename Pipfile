@@ -1,0 +1,30 @@
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+streamlit = "*"
+pandas = "*"
+numpy = "<2.4"
+scipy = "*"
+scikit-learn = "*"
+statsmodels = "*"
+plotly = "*"
+matplotlib = "*"
+seaborn = "*"
+pyarrow = "*"
+kaleido = "*"
+hdbscan = "*"
+umap-learn = "*"
+pyranges = "*"
+lifelines = "*"
+liftover = "*"
+gimmemotifs = "==0.18.4"
+pysam = "==0.24.1"
+xxhash = "==4.0.2"
+
+[dev-packages]
+
+[requires]
+python_version = "3.12"

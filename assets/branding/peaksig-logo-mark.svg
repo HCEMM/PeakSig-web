@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   viewBox="0 0 330 240"
+   role="img"
+   aria-labelledby="title desc"
+   version="1.1"
+   id="svg8"
+   sodipodi:docname="peaksig-logo.svg"
+   inkscape:version="1.4.2 (ebf0e940, 2025-05-08)"
+   width="330"
+   height="240"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg"
+   xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+   xmlns:cc="http://creativecommons.org/ns#"
+   xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <defs
+     id="defs8" />
+  <sodipodi:namedview
+     id="namedview8"
+     pagecolor="#ffffff"
+     bordercolor="#000000"
+     borderopacity="0.25"
+     inkscape:showpageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:zoom="0.66"
+     inkscape:cx="387.12121"
+     inkscape:cy="0.75757576"
+     inkscape:window-width="1792"
+     inkscape:window-height="828"
+     inkscape:window-x="0"
+     inkscape:window-y="30"
+     inkscape:window-maximized="0"
+     inkscape:current-layer="svg8" />
+  <title
+     id="title">PeakSig logo</title>
+  <desc
+     id="desc">Genomic signal peaks beneath a mountain-like peak, followed by the PeakSig wordmark.</desc>
+  <!-- Flat vector mark: no gradients, masks, filters, or raster elements. -->
+  <g
+     id="mark"
+     transform="translate(-24.484848,-20.283407)">
+    <!-- Mountain / peak silhouette. -->
+    <!-- Genomic signal profile. -->
+    <!-- Minimal genomic coordinate track. -->
+    <g
+       id="g8">
+      <path
+         d="m 46.070609,216.21642 c 25,0 36,-11 47,-39 10.000001,-26 24.000001,-32 36.000001,0 11,27 21,39 41,39 z"
+         fill="#3b82c4"
+         id="path2" />
+      <path
+         d="m 134.07061,216.21642 c 25,0 33,-32 42,-80 8,-45.000003 22,-51.000003 31,0 9,49 18,80 43,80 z"
+         fill="#ef3f43"
+         id="path3" />
+      <path
+         d="m 216.07061,216.21642 c 22,0 32,-11 43,-39 10,-26 24,-32 36,0 11,27 20,39 37,39 z"
+         fill="#3b82c4"
+         id="path4" />
+      <path
+         d="M 46.070609,216.21642 H 332.07061"
+         stroke="#27679d"
+         stroke-width="10"
+         stroke-linecap="round"
+         id="path5" />
+      <path
+         d="m 74.070609,216.21642 v 20 m 38.000001,-20 v 20 m 38,-20 v 20 m 38,-20 v 20 m 38,-20 v 20 m 38,-20 v 20 m 38,-20 v 20"
+         stroke="#27679d"
+         stroke-width="8"
+         stroke-linecap="round"
+         id="path6" />
+      <path
+         d="M 58.070609,240.21642 H 320.07061"
+         stroke="#27679d"
+         stroke-width="9"
+         stroke-linecap="round"
+         id="path7" />
+      <path
+         style="fill:#27679d;fill-opacity:1;stroke-width:0.718178;-inkscape-stroke:none"
+         d="M 57.578611,181.10712 107.9797,94.201267 139.41909,122.98915 193.20698,37.761871 235.63122,102.15581 277.60842,75.261877 317.43363,185.81736 269.24817,98.849785 234.87365,119.95884 193.96456,68.443687 144.34334,142.30733 112.52515,120.71642 Z"
+         id="path8"
+         sodipodi:nodetypes="ccccccccccccc" />
+    </g>
+  </g>
+  <!-- Recommended wordmark: blue is the primary brand color; red highlights signal. -->
+  <metadata
+     id="metadata8">
+    <rdf:RDF>
+      <cc:Work
+         rdf:about="">
+        <dc:title>PeakSig logo</dc:title>
+      </cc:Work>
+    </rdf:RDF>
+  </metadata>
+</svg>
