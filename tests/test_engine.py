@@ -72,5 +72,19 @@ printf 'col_id\\ttrack_name\\n0\\tA\\n1\\tB\\n' > "$6"
         self.assertEqual(dense.loc["chr1:0-2", "B"], 0.5)
 
 
+    def test_matrix_requests_optional_track_stats(self):
+        body = """\
+test "$7" = "--include-track-stats" || exit 9
+printf 'row_id\\tcol_id\\tscore\\n0\\t0\\t1\\n' > "$4"
+printf 'row_id\\tname\\n0\\tchr1:0-2\\n' > "$5"
+printf 'col_id\\ttrack_name\\ttrack_bins_total\\tis_candidate\\n0\\tA\\t100\\t1\\n1\\tB\\t200\\t0\\n' > "$6"
+"""
+        matrix_binary = self.executable("matrix-with-track-stats", body)
+        engine = PeakSigEngine(self.config(matrix_binary, matrix_binary))
+        result = engine.matrix(self.database, b"chr1\t0\t2\n", include_track_stats=True)
+        self.assertEqual(result.columns["track_bins_total"].tolist(), [100, 200])
+        self.assertEqual(result.columns["is_candidate"].tolist(), [1, 0])
+
+
 if __name__ == "__main__":
     unittest.main()

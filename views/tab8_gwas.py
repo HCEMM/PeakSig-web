@@ -44,12 +44,14 @@ from utils import (
     merge_track_metadata,
     run_peaksig,
 )
-from peaksig.engine import MatrixMode, PeakSigEngine, matrix_to_dense
+from peaksig.engine import MatrixMode, MatrixResult, PeakSigEngine, matrix_to_dense
+from peaksig.exceptions import InputValidationError
 from peaksig.heatmap_sampling import subset_heatmap_matrix
 from peaksig.heatmap_display import add_row_group_gaps, top_annotation_colors
 from peaksig.heatmap_rendering import render_adaptive_heatmap
 from peaksig.variant_inputs import (
     VariantInputError,
+    limit_query_loci,
     normalize_uploaded_query,
     rsids_to_bed,
 )
@@ -89,6 +91,7 @@ except ImportError:
 
 
 DBSNP_LOOKUP_PATH = Path(genome_resource_path("rsid_lookup", "hg38"))
+CONTEXT_MAX_QUERY_LOCI = 200_000
 
 
 # =========================================================================
@@ -160,8 +163,10 @@ def run_peaksig_matrix_backend(
         bed_bytes: bytes,
 ) -> pd.DataFrame:
     """Compatibility wrapper preserving the tab's existing dense binary output."""
-    engine = PeakSigEngine()
-    result = engine.matrix(db_path, bed_bytes, MatrixMode.BINARY)
+    return _context_binary_frame(PeakSigEngine().matrix(db_path, bed_bytes, MatrixMode.BINARY))
+
+
+def _context_binary_frame(result: MatrixResult) -> pd.DataFrame:
     return matrix_to_dense(result).astype(np.uint8)
 
 
@@ -252,6 +257,26 @@ def filter_context_matrix_reference_tracks(
     return filtered.loc[:, [column for column in filtered.columns if str(column) in retained_names]].copy()
 
 
+def _build_context_reference_matrix(
+        db_path: str,
+        bed_bytes: bytes,
+        metadata: pd.DataFrame,
+        min_database_peaks: int,
+        min_label_samples: int,
+) -> pd.DataFrame:
+    result = PeakSigEngine().matrix(
+        db_path, bed_bytes, MatrixMode.BINARY, include_track_stats=True
+    )
+    candidate_tracks = result.columns.loc[
+        result.columns["is_candidate"].eq(1), ["track_name", "track_bins_total"]
+    ]
+    dense_df = _context_binary_frame(result)
+    del result
+    return filter_context_matrix_reference_tracks(
+        dense_df, candidate_tracks, metadata, min_database_peaks, min_label_samples
+    )
+
+
 def build_context_matrix_download_bundle(
         matrix: pd.DataFrame,
         metadata: pd.DataFrame,
@@ -259,6 +284,7 @@ def build_context_matrix_download_bundle(
         raw_shape: tuple[int, int],
         drop_zero_rows: bool,
         max_zero_pct: float,
+        sampling_notice: str | None = None,
 ) -> tuple[bytes, int]:
     """Create a compressed, reproducible matrix-and-annotation export."""
     annotations = build_context_matrix_annotations(matrix.columns, metadata)
@@ -267,12 +293,14 @@ def build_context_matrix_download_bundle(
     export_matrix.index = export_matrix.index.astype(str)
     export_matrix.index.name = "locus_id"
 
+    sampling_line = f"{sampling_notice}\n" if sampling_notice else ""
     readme = (
         "PeakSig Epigenetic Context Explorer export\n"
         "===========================================\n\n"
         f"Reference database: {database_name}\n"
         f"Full matrix before sparsity filtering: {raw_shape[0]} loci x {raw_shape[1]} tracks\n"
         f"Exported active matrix: {matrix.shape[0]} loci x {matrix.shape[1]} tracks\n"
+        f"{sampling_line}"
         f"Drop inactive loci: {bool(drop_zero_rows)}\n"
         f"Maximum zero fraction per retained track: {float(max_zero_pct):.4f}\n"
         f"Annotation matches: {matched_count}/{len(annotations)} matrix columns\n\n"
@@ -1102,6 +1130,7 @@ def render_tab8(tab_container, show_header=True):
             't8_s2_expander_open': True,
             't8_query_variant_table': None,
             't8_query_input_summary': None,
+            't8_query_sampling_notice': None,
             't8_query_input_format': None,
         }
         for k, v in state_defaults.items():
@@ -1143,6 +1172,7 @@ def render_tab8(tab_container, show_header=True):
                     "t8_sec2_enrich_res",
                     "t8_query_variant_table",
                     "t8_query_input_summary",
+                    "t8_query_sampling_notice",
                     "t8_query_input_format",
                 )
                 context_example_pending_keys = (
@@ -1311,6 +1341,23 @@ def render_tab8(tab_container, show_header=True):
                         "rsIDs are resolved against dbSNP build 151 hg38 coordinates. The original "
                         "variant span is retained, including deletion length, before expansion."
                     )
+                sampling_seed = None
+                with st.expander(f"Large inputs · {CONTEXT_MAX_QUERY_LOCI:,}-locus limit"):
+                    if st.checkbox(
+                        "Subsample larger inputs",
+                        key="t8_subsample_large_input",
+                        help="Randomly select input intervals without replacement before building the matrix.",
+                    ):
+                        seed_default = {} if "t8_subsample_seed" in st.session_state else {"value": 42}
+                        sampling_seed = int(st.number_input(
+                            "Subsampling seed",
+                            min_value=0,
+                            max_value=2**32 - 1,
+                            step=1,
+                            key="t8_subsample_seed",
+                            help="Use the same seed and input file to reproduce the subset.",
+                            **seed_default,
+                        ))
                 st.markdown("##### Matrix sparsity")
                 sparsity_col, track_col = st.columns(2)
                 drop_zeros = sparsity_col.checkbox(
@@ -1374,6 +1421,8 @@ def render_tab8(tab_container, show_header=True):
             st.session_state.pop("t8_example_pending_build", None)
             st.session_state.pop("t8_example_pending_fisher", None)
             st.session_state.pop("t8_example_pending_group_enrich", None)
+            st.session_state.pop("t8_subsample_large_input", None)
+            st.session_state.pop("t8_subsample_seed", None)
             st.rerun()
 
         if submit_build or st.session_state.pop("t8_example_pending_build", False):
@@ -1391,6 +1440,7 @@ def render_tab8(tab_container, show_header=True):
             pending_variant_table = None
             pending_summary = None
             pending_source_format = None
+            sampling_notice = None
             try:
                 if query_input_type == "dbSNP rsIDs":
                     rsid_sources = [pasted_rsids]
@@ -1411,6 +1461,14 @@ def render_tab8(tab_container, show_header=True):
                     normalized_query = normalize_uploaded_query(
                         uploaded_bed.name, uploaded_bed.getvalue()
                     )
+                normalized_query, original_loci = limit_query_loci(
+                    normalized_query, CONTEXT_MAX_QUERY_LOCI, seed=sampling_seed
+                )
+                if original_loci > CONTEXT_MAX_QUERY_LOCI:
+                    sampling_notice = (
+                        f"Randomly subsampled {CONTEXT_MAX_QUERY_LOCI:,} of {original_loci:,} "
+                        f"input interval rows (seed {sampling_seed}). Results describe this subset."
+                    )
                 bed_bytes = normalized_query.bed_bytes
                 if normalized_query.records:
                     pending_variant_table = pd.DataFrame(normalized_query.records)
@@ -1429,28 +1487,19 @@ def render_tab8(tab_container, show_header=True):
                     pending_summary = "Ingested the uploaded hg38 coordinate file."
                 if normalized_query.warning:
                     st.warning(normalized_query.warning)
-            except VariantInputError as exc:
+            except (VariantInputError, InputValidationError) as exc:
                 st.error(f"⚠️ Query input error: {exc}")
                 return
 
-            with st.spinner("Executing Rust backend binary (peaksig_matrix: binary mode)..."):
+            with st.spinner("Building the binary overlap matrix and filtering reference tracks..."):
                 try:
-                    raw_dense_df = run_peaksig_matrix_backend(
-                        db_path=db_entry["path"],
-                        bed_bytes=bed_bytes
-                    )
-                    track_statistics = run_peaksig(
-                        db_entry["path"],
-                        bed_bytes,
-                        pbar=None,
-                    )
                     matrix_metadata = get_cached_metadata_for_db(
                         selected_db_key,
                         db_entry["map"],
                     )
-                    raw_dense_df = filter_context_matrix_reference_tracks(
-                        raw_dense_df,
-                        track_statistics,
+                    raw_dense_df = _build_context_reference_matrix(
+                        db_entry["path"],
+                        bed_bytes,
                         matrix_metadata,
                         min_database_peaks=min_db_peaks_t8,
                         min_label_samples=min_ref_samples_t8,
@@ -1488,6 +1537,7 @@ def render_tab8(tab_container, show_header=True):
                     st.session_state['t8_ordered_samples'] = None
                     st.session_state["t8_query_variant_table"] = pending_variant_table
                     st.session_state["t8_query_input_summary"] = pending_summary
+                    st.session_state["t8_query_sampling_notice"] = sampling_notice
                     st.session_state["t8_query_input_format"] = pending_source_format
                     for motif_result_key in list(st.session_state):
                         if motif_result_key.startswith(("t8_motif_", "t8_s1_motif_", "t8_s2_motif_")):
@@ -1504,6 +1554,9 @@ def render_tab8(tab_container, show_header=True):
         query_input_summary = st.session_state.get("t8_query_input_summary")
         if query_input_summary:
             st.info(query_input_summary)
+        sampling_notice = st.session_state.get("t8_query_sampling_notice")
+        if sampling_notice:
+            st.warning(sampling_notice)
         query_variant_table = st.session_state.get("t8_query_variant_table")
         if query_variant_table is not None:
             coordinate_expander_label = (
@@ -1552,6 +1605,7 @@ def render_tab8(tab_container, show_header=True):
                     raw_shape,
                     bool(filter_settings["drop_zero_rows"]),
                     float(filter_settings["max_zero_pct"]),
+                    sampling_notice=sampling_notice,
                 )
             safe_db_name = "".join(
                 character.lower() if character.isalnum() else "_"

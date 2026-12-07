@@ -14,6 +14,9 @@ os.environ.setdefault("NUMBA_CACHE_DIR", str(Path(tempfile.gettempdir()) / "peak
 from streamlit.testing.v1 import AppTest
 
 from peaksig.variant_inputs import (
+    NormalizedQuery,
+    VariantInputError,
+    limit_query_loci,
     parse_rsid_text,
     rsids_to_bed,
     vcf_to_bed,
@@ -34,6 +37,32 @@ class VariantInputTests(unittest.TestCase):
         self.assertEqual(query.bed_bytes, b"chr12\t102955000\t102955001\trs1\n")
         self.assertEqual(query.source_format, "VCF")
         self.assertIsNone(query.warning)
+
+    def test_query_locus_limit_rejects_larger_beds_without_explicit_sampling(self):
+        query = NormalizedQuery(
+            b"# comment\nchr1\t1\t2\ta\nchr2\t3\t4\tb\nchr2\t4\t5\tc\n",
+            (),
+            "BED-like",
+        )
+        self.assertEqual(limit_query_loci(query, 3), (query, 3))
+        with self.assertRaisesRegex(VariantInputError, "Subsample larger inputs"):
+            limit_query_loci(query, 2)
+
+        sampled, original_count = limit_query_loci(query, 2, seed=42)
+        self.assertEqual(original_count, 3)
+        self.assertEqual(sampled.bed_bytes, b"# comment\nchr1\t1\t2\ta\nchr2\t4\t5\tc\n")
+        self.assertEqual(limit_query_loci(query, 2, seed=42), (sampled, 3))
+
+    def test_query_subsampling_keeps_variant_records_aligned_with_bed(self):
+        query = vcf_to_bed(
+            "variants.vcf",
+            b"##fileformat=VCFv4.2\n1\t2\trs1\tA\tG\n1\t4\trs2\tA\tC\n2\t6\trs3\tA\tT\n",
+        )
+        sampled, original_count = limit_query_loci(query, 2, seed=42)
+        self.assertEqual(original_count, 3)
+        self.assertEqual(sampled.bed_bytes, b"chr1\t1\t2\trs1\nchr2\t5\t6\trs3\n")
+        self.assertEqual([row["name"] for row in sampled.records], ["rs1", "rs3"])
+        self.assertEqual(sampled.warning, query.warning)
 
     def test_dbsnp_ids_are_resolved_with_independent_interval_expansion(self):
         import pyarrow as pa

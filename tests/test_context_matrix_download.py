@@ -53,6 +53,7 @@ class ContextMatrixDownloadTests(unittest.TestCase):
             (3, 4),
             True,
             0.95,
+            sampling_notice="Randomly subsampled 2 of 5 input interval rows (seed 42).",
         )
 
         self.assertEqual(matched_count, 2)
@@ -70,6 +71,7 @@ class ContextMatrixDownloadTests(unittest.TestCase):
         pd.testing.assert_frame_equal(matrix, expected_matrix, check_dtype=False)
         self.assertEqual(annotations["matrix_column_index"].tolist(), [0, 1])
         self.assertIn("Full matrix before sparsity filtering: 3 loci x 4 tracks", readme)
+        self.assertIn("Randomly subsampled 2 of 5 input interval rows (seed 42).", readme)
         self.assertIn("cell_slims", readme)
 
 

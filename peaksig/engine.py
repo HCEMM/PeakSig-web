@@ -123,7 +123,12 @@ class PeakSigEngine:
         )
 
     def matrix(
-        self, database: str | Path, bed_bytes: bytes, mode: MatrixMode = MatrixMode.BINARY
+        self,
+        database: str | Path,
+        bed_bytes: bytes,
+        mode: MatrixMode = MatrixMode.BINARY,
+        *,
+        include_track_stats: bool = False,
     ) -> MatrixResult:
         binary = self._require_file(self.config.matrix_binary, "PeakSig matrix executable", executable=True)
         db_path = self._require_file(Path(database), "PeakSig database")
@@ -142,6 +147,8 @@ class PeakSigEngine:
             )
             query.write_bytes(bed_bytes)
             command = [str(binary), str(db_path), str(query), mode.value, str(matrix), str(rows), str(columns)]
+            if include_track_stats:
+                command.append("--include-track-stats")
             completed, elapsed = self._execute(command)
             try:
                 entry_df = pd.read_csv(matrix, sep="\t")
@@ -149,9 +156,12 @@ class PeakSigEngine:
                 column_df = pd.read_csv(columns, sep="\t")
             except Exception as exc:
                 raise OutputSchemaError("PeakSig matrix output files are missing or malformed.") from exc
+        column_fields = {"col_id", "track_name"}
+        if include_track_stats:
+            column_fields.update(("track_bins_total", "is_candidate"))
         expected = [({"row_id", "col_id", "score"}, entry_df, "matrix"),
                     ({"row_id", "name"}, row_df, "rows"),
-                    ({"col_id", "track_name"}, column_df, "columns")]
+                    (column_fields, column_df, "columns")]
         for required, frame, label in expected:
             missing = required - set(frame.columns)
             if missing:

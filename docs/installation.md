@@ -31,6 +31,20 @@ PEAKSIG_BUILD_THREADS=4 \
 
 The launcher validates the Rust executables, registry, indexes, metadata, and annotations before starting Streamlit.
 
+Epigenetic Context requires a `peaksig_matrix` build that supports
+`--include-track-stats`. If you are updating an existing installation, rebuild
+the matrix executable from the updated PeakSig tool repository:
+
+```bash
+cd ../peaksig_tool
+cargo build --release --locked --bin peaksig_matrix
+./target/release/peaksig_matrix --help
+```
+
+Epigenetic Context accepts up to 200,000 input intervals per run. Use **Large
+inputs → Subsample larger inputs** to select a reproducible subset from a
+larger query.
+
 ## Figure export
 
 Interactive figures work without a server browser. SVG and PNG preparation through Kaleido requires Chrome or Chromium:

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import gzip
+import random
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
+
+from peaksig.validation import validate_bed_bytes
 
 
 class VariantInputError(ValueError):
@@ -49,6 +52,51 @@ def _bed_bytes(records: Iterable[dict[str, object]]) -> bytes:
         for record in records
     ]
     return (("\n".join(lines) + "\n") if lines else "").encode("utf-8")
+
+
+def _is_bed_data_line(line: bytes) -> bool:
+    stripped = line.strip()
+    return bool(stripped) and not stripped.startswith((b"#", b"track", b"browser"))
+
+
+def limit_query_loci(
+    query: NormalizedQuery,
+    max_loci: int,
+    *,
+    seed: int | None = None,
+) -> tuple[NormalizedQuery, int]:
+    """Keep up to max_loci input rows, sampling only when a seed is supplied."""
+    if query.records:
+        original_count = len(query.records)
+    else:
+        bed_lines = query.bed_bytes.splitlines(keepends=True)
+        data_indices = [index for index, line in enumerate(bed_lines) if _is_bed_data_line(line)]
+        original_count = len(data_indices)
+
+    if original_count <= max_loci:
+        return query, original_count
+    if seed is None:
+        raise VariantInputError(
+            f"The query contains {original_count:,} interval rows. Epigenetic Context allows "
+            f"up to {max_loci:,} per run. Enable “Subsample larger inputs” under “Large inputs” "
+            "and run again, or provide a smaller query."
+        )
+
+    selected = sorted(random.Random(seed).sample(range(original_count), max_loci))
+    if query.records:
+        records = tuple(query.records[index] for index in selected)
+        return replace(query, bed_bytes=_bed_bytes(records), records=records), original_count
+
+    # Validate the original BED so sampling cannot hide a malformed input row.
+    validate_bed_bytes(
+        query.bed_bytes, max_bytes=len(query.bed_bytes), max_intervals=original_count
+    )
+    kept_indices = {data_indices[index] for index in selected}
+    sampled_bed = b"".join(
+        line for index, line in enumerate(bed_lines)
+        if index in kept_indices or not _is_bed_data_line(line)
+    )
+    return replace(query, bed_bytes=sampled_bed), original_count
 
 
 def parse_rsid_text(text: str) -> tuple[int, ...]:
