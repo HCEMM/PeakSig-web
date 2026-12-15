@@ -47,6 +47,14 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result.run.validation.interval_count, 1)
         self.assertGreaterEqual(result.run.elapsed_seconds, 0)
 
+    def test_numeric_chromosomes_are_prefixed_before_engine_execution(self):
+        binary = self.executable(
+            "numeric-chromosomes",
+            f"grep -q '^chr1' \"$2\" || exit 9\nprintf '{ENRICHMENT_HEADER}\\n0\\ttrack\\t1\\t2\\t0.5\\t0.1\\t1\\t2\\t2\\n'",
+        )
+        result = PeakSigEngine(self.config(binary)).enrichment(self.database, b"1\t0\t2\n")
+        self.assertEqual(result.run.validation.interval_count, 1)
+
     def test_reports_exit_diagnostics(self):
         binary = self.executable("failure", "echo 'bad database' >&2\nexit 7\n")
         with self.assertRaisesRegex(EngineExecutionError, "bad database"):

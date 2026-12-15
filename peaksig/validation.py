@@ -17,6 +17,45 @@ class BedValidationReport:
     has_overlaps: bool
 
 
+def normalize_bed_chromosome_prefix(content: bytes) -> tuple[bytes, int]:
+    """Add ``chr`` to standard unprefixed BED chromosome values.
+
+    Data columns, comments, track/browser declarations, and line endings are
+    retained exactly. Numeric chromosomes and the standard X/Y/M/MT labels are
+    normalized; other contig labels are left unchanged rather than guessed.
+    """
+    if not content:
+        return content, 0
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise InputValidationError("BED input must be UTF-8 encoded text.") from exc
+
+    normalized_lines: list[str] = []
+    changed_count = 0
+    for raw_line in text.splitlines(keepends=True):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", "track", "browser")):
+            normalized_lines.append(raw_line)
+            continue
+        line_ending = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
+        body = raw_line[:-len(line_ending)] if line_ending else raw_line
+        fields = body.split("\t")
+        if len(fields) < 3:
+            normalized_lines.append(raw_line)
+            continue
+        chromosome = fields[0].strip()
+        chromosome_upper = chromosome.upper()
+        if not chromosome.lower().startswith("chr") and (
+            chromosome.isdigit() or chromosome_upper in {"X", "Y", "M", "MT"}
+        ):
+            fields[0] = "chrM" if chromosome_upper in {"M", "MT"} else f"chr{chromosome}"
+            changed_count += 1
+        normalized_lines.append("\t".join(fields) + line_ending)
+
+    return "".join(normalized_lines).encode("utf-8"), changed_count
+
+
 def validate_bed_bytes(
     content: bytes,
     *,

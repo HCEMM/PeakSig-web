@@ -33,6 +33,7 @@ class FocusedValidationTests(unittest.TestCase):
     def test_focused_validation_reuses_displayed_matrices(self):
         pattern_source = Path("views/tab3_multi.py").read_text(encoding="utf-8")
         pseudobulk_source = Path("views/tab4_pseudobulk.py").read_text(encoding="utf-8")
+        focused_source = Path("views/focused_validation.py").read_text(encoding="utf-8")
 
         self.assertIn("st.session_state['mb_display_matrix'] = ordered_bin.copy()", pattern_source)
         self.assertIn("st.session_state['mb_display_groups'] = list(sample_groups)", pattern_source)
@@ -42,6 +43,29 @@ class FocusedValidationTests(unittest.TestCase):
         self.assertIn("st.session_state['pb_display_groups'] = list(sample_groups)", pseudobulk_source)
         self.assertIn('get("pb_display_matrix")', pseudobulk_source)
         self.assertIn('get("pb_display_groups")', pseudobulk_source)
+        self.assertIn("PSEUDOBULK_HEATMAP_COLUMN_FONT_SIZE = 16", pseudobulk_source)
+        self.assertIn("PSEUDOBULK_HEATMAP_TITLE_FONT_SIZE = 20", pseudobulk_source)
+        self.assertIn("PSEUDOBULK_HEATMAP_LEGEND_FONT_SIZE = 14", pseudobulk_source)
+        self.assertIn("PSEUDOBULK_HEATMAP_LEGEND_TITLE_FONT_SIZE = 15", pseudobulk_source)
+        self.assertIn("PSEUDOBULK_HEATMAP_LEGEND_MARKER_SIZE = 12", pseudobulk_source)
+        self.assertIn(
+            "column_label_font_size=PSEUDOBULK_HEATMAP_COLUMN_FONT_SIZE",
+            pseudobulk_source,
+        )
+        self.assertIn("PATTERN_HEATMAP_COLUMN_FONT_SIZE = 16", pattern_source)
+        self.assertIn("PATTERN_HEATMAP_TITLE_FONT_SIZE = 20", pattern_source)
+        self.assertIn("PATTERN_HEATMAP_LEGEND_FONT_SIZE = 14", pattern_source)
+        self.assertIn("PATTERN_HEATMAP_LEGEND_TITLE_FONT_SIZE = 15", pattern_source)
+        self.assertIn("PATTERN_HEATMAP_LEGEND_MARKER_SIZE = 12", pattern_source)
+        self.assertIn("size=PATTERN_HEATMAP_COLUMN_FONT_SIZE", pattern_source)
+        self.assertIn(
+            "column_label_font_size=PATTERN_HEATMAP_COLUMN_FONT_SIZE",
+            pattern_source,
+        )
+        self.assertIn(
+            "column_label_font_size=column_label_font_size",
+            focused_source,
+        )
 
     def test_focused_sections_are_outside_result_tabs(self):
         pattern_source = Path("views/tab3_multi.py").read_text(encoding="utf-8")

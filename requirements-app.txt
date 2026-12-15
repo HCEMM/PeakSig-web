@@ -1,4 +1,4 @@
-# Direct runtime dependencies mirrored from Pipfile.lock.
+# Direct runtime dependencies for setup_example_site.sh (Python 3.12).
 streamlit==1.66.0
 pandas==2.3.3
 numpy==2.3.5
@@ -18,3 +18,5 @@ liftover==1.5.0
 gimmemotifs==0.18.4
 pysam==0.24.1
 xxhash==4.0.2
+tilesig==0.1.2
+Pillow>=10,<13

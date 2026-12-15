@@ -1,8 +1,10 @@
 import json
 import os
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -17,6 +19,7 @@ from peaksig.variant_inputs import (
     NormalizedQuery,
     VariantInputError,
     limit_query_loci,
+    normalize_uploaded_query,
     parse_rsid_text,
     rsids_to_bed,
     vcf_to_bed,
@@ -29,6 +32,17 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class VariantInputTests(unittest.TestCase):
+    def test_bed_like_input_adds_chr_prefix_and_preserves_extra_columns(self):
+        query = normalize_uploaded_query(
+            "numeric.bed",
+            b"# comment\n1\t10\t20\tpeak_a\nchr2\t30\t40\tpeak_b\nMT\t50\t60\tpeak_c\n",
+        )
+        self.assertEqual(
+            query.bed_bytes,
+            b"# comment\nchr1\t10\t20\tpeak_a\nchr2\t30\t40\tpeak_b\nchrM\t50\t60\tpeak_c\n",
+        )
+        self.assertIn("added the 'chr' prefix to 2 chromosome value", query.warning)
+
     def test_vcf_is_converted_to_zero_based_bed_and_accepts_single_base_variants(self):
         query = vcf_to_bed(
             "variants.vcf",
@@ -94,6 +108,92 @@ class VariantInputTests(unittest.TestCase):
         )
         self.assertEqual(query.source_format, "dbSNP rsIDs")
         self.assertIn("rs999", query.warning)
+
+    def test_dbsnp_coordinate_aliases_are_collapsed_before_matrix_generation(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lookup = Path(tmp) / "dbsnp.parquet"
+            pq.write_table(
+                pa.table(
+                    {
+                        "rsid": pa.array([10, 20, 30], type=pa.uint32()),
+                        "chr": ["chr1", "chr1", "chr2"],
+                        "start": pa.array([100, 100, 300], type=pa.uint32()),
+                        "end": pa.array([101, 101, 301], type=pa.uint32()),
+                    }
+                ),
+                lookup,
+            )
+            query = rsids_to_bed("rs20 rs10 rs20 rs30", lookup)
+
+        self.assertEqual(len(query.records), 2)
+        self.assertEqual(
+            query.bed_bytes,
+            b"chr1\t75\t126\trs20;rs10\nchr2\t275\t326\trs30\n",
+        )
+        self.assertIn("Collapsed 1 coordinate-identical dbSNP mapping", query.warning)
+
+
+class ContextGroupingHelperTests(unittest.TestCase):
+    def test_unsupervised_grouping_prefers_organ_when_available(self):
+        from views.tab8_gwas import _default_primary_grouping_index
+
+        columns = ["Factor", "broad_organ", "Organ", "classification"]
+        selected_index = _default_primary_grouping_index(
+            columns,
+            "ENCODE Histone",
+            prefer_organ=True,
+        )
+        self.assertEqual(columns[selected_index], "Organ")
+
+    def test_grouping_annotations_normalize_missing_and_numeric_values(self):
+        from views.tab8_gwas import _normalize_grouping_annotations
+
+        normalized = _normalize_grouping_annotations(
+            [" lung ", np.nan, 3.0, "None"],
+            ["a", "b", "c", "d"],
+        )
+        self.assertEqual(
+            normalized.tolist(),
+            ["lung", "Unannotated", "3.0", "Unannotated"],
+        )
+
+    def test_colocalization_landscape_accepts_mixed_grouping_values(self):
+        from views.tab8_gwas import generate_combined_landscape_with_mini_hm
+
+        loci = ["chr1:10-20", "chr1:30-40"]
+        main_matrix = pd.DataFrame(
+            [[1, 0], [0, 1]],
+            index=loci,
+            columns=["track_a", "track_b"],
+        )
+        factor_matrix = pd.DataFrame(
+            [[1], [0]],
+            index=loci,
+            columns=["ar_track"],
+        )
+        figure = generate_combined_landscape_with_mini_hm(
+            main_mat_df=main_matrix,
+            main_col_groups=["Lung", np.nan],
+            main_group_col_name="Organ",
+            tf_sub_mat=factor_matrix,
+            tf_col_factors=["AR"],
+            ordered_loci=loci,
+            selected_factors=["AR"],
+            row_clusters_or_classes=[0, 1],
+            row_color_map=[
+                [0.0, "#E41A1C"],
+                [0.5, "#E41A1C"],
+                [0.5, "#377EB8"],
+                [1.0, "#377EB8"],
+            ],
+            column_label_font_size=16,
+        )
+        self.assertGreater(len(figure.data), 0)
+        self.assertEqual(figure.layout.xaxis6.tickfont.size, 16)
+        self.assertEqual(figure.layout.xaxis8.tickfont.size, 16)
 
 
 class EnrichmentOutputTests(unittest.TestCase):
@@ -178,13 +278,51 @@ class StreamlitAppSmokeTests(unittest.TestCase):
         self.assertIn("Reference Enrichment", [item.label for item in app.button])
         self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
 
+    def test_bed_uploader_normalizes_numeric_chromosomes_and_warns(self):
+        app = self.authenticated_app()
+        next(button for button in app.button if button.label == "Reference Enrichment").click()
+        app.run(timeout=90)
+
+        next(
+            item for item in app.file_uploader
+            if item.label == "Upload BED/narrowPeak/broadPeak"
+        ).set_value(("numeric.bed", b"1\t10\t20\tpeak_a\nchr2\t30\t40\tpeak_b\n", "text/plain"))
+        app.run(timeout=90)
+
+        stored = app.session_state["_peaksig_workflow_uploads"]["s_up_0"][0]
+        self.assertEqual(
+            stored["data"],
+            b"chr1\t10\t20\tpeak_a\nchr2\t30\t40\tpeak_b\n",
+        )
+        self.assertEqual(stored["chromosome_prefix_added"], 1)
+        self.assertTrue(
+            any("added the `chr` prefix to 1 chromosome value" in item.value for item in app.warning)
+        )
+        self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+
     def test_plotly_download_helper_exports_only_after_prepare_click(self):
         app = AppTest.from_string(
             """
 import streamlit as st
+from types import SimpleNamespace
 from peaksig.ui_shell import render_plotly_figure_downloads
 
 class FakeFigure:
+    layout = SimpleNamespace(annotations=[])
+    data = []
+
+    def to_plotly_json(self):
+        return {"data": [], "layout": {}}
+
+    def update_layout(self, **kwargs):
+        pass
+
+    def update_xaxes(self, **kwargs):
+        pass
+
+    def update_yaxes(self, **kwargs):
+        pass
+
     def to_json(self):
         return '{"data": [], "layout": {}}'
 
@@ -327,6 +465,23 @@ st.write(f"ROWS={st.session_state['mb_result_probe']['rows']}")
         self.assertIn('rgba(214,39,40,0.34)', source)
         self.assertIn('for boundary in np.arange(0.5, len(unique_cohorts) - 0.5, 1.0)', source)
         self.assertIn('color="rgba(71,85,105,0.30)"', source)
+        self.assertIn('range=[-0.5, len(x_order) - 0.5]', source)
+        self.assertIn('0 if expression_min >= 0 else expression_min', source)
+
+    def test_tcga_clinical_plots_use_larger_consistent_typography(self):
+        from views.tab9_tcga import _style_clinical_prognostic_figure
+
+        figure = go.Figure(
+            go.Scatter(x=[0, 1], y=[1, 0], mode="text", text=["4", "2"])
+        )
+        figure.add_annotation(x=0.5, y=0.5, text="HR = 2")
+        _style_clinical_prognostic_figure(figure)
+
+        self.assertEqual(figure.layout.title.font.size, 20)
+        self.assertEqual(figure.layout.xaxis.tickfont.size, 16)
+        self.assertEqual(figure.layout.yaxis.title.font.size, 18)
+        self.assertEqual(figure.layout.annotations[0].font.size, 14)
+        self.assertEqual(figure.data[0].textfont.size, 14)
 
     def test_tcga_expression_supports_cohort_filtering_and_significance_stars(self):
         from views.tab9_tcga import _pvalue_stars
@@ -343,6 +498,23 @@ st.write(f"ROWS={st.session_state['mb_result_probe']['rows']}")
         self.assertIn("plot_signature = (search_gene, tuple(selected_tcga_cohorts))", source)
         self.assertIn("stars = _pvalue_stars(stat_row['Pval'])", source)
         self.assertIn("**Significance thresholds**", source)
+
+    def test_streamlit_width_api_and_tcga_gene_state_are_unambiguous(self):
+        python_sources = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in PROJECT_ROOT.rglob("*.py")
+            if "__pycache__" not in path.parts and "tests" not in path.parts
+        )
+        tcga_source = (PROJECT_ROOT / "views" / "tab9_tcga.py").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertNotIn("use_container_width", python_sources)
+        self.assertIn('if "t9_gene_text_search" not in st.session_state:', tcga_source)
+        self.assertNotIn(
+            'value=st.session_state["t9_persistent_search_str"]',
+            tcga_source,
+        )
 
     def test_tcga_survival_section_links_to_survsig_below_run_button(self):
         source = (PROJECT_ROOT / "views" / "tab9_tcga.py").read_text(encoding="utf-8")
@@ -409,6 +581,29 @@ render_focused_motif_overlay(
         self.assertIn('"Significant in Target": "Target"', source)
         self.assertIn('"Significant in Background": "BG"', source)
         self.assertIn('"Not Significant": "NS"', source)
+        self.assertNotIn('with st.container(height=680):', source)
+        self.assertIn('key="t8_super_heat_fig"', source)
+        self.assertIn('SUPERVISED_TARGET_COLOR = "#C62828"', source)
+        self.assertIn('SUPERVISED_BACKGROUND_COLOR = "#1D3557"', source)
+        self.assertIn('(\"Target\", SUPERVISED_TARGET_COLOR)', source)
+        self.assertIn('(\"Background\", SUPERVISED_BACKGROUND_COLOR)', source)
+        self.assertNotIn('"#9CA3AF"', source)
+        self.assertIn('row_groups=ordered_super_classes', source)
+        self.assertIn('statistical_preview = statistical_records.head(1000)', source)
+        self.assertNotIn('csv_spec_bytes = res_df.to_csv(index=False)', source)
+        self.assertIn('with st.form("t8_s2_coloc_settings_form"', source)
+        self.assertIn('"Update co-localization"', source)
+        self.assertIn('cache_token=("supervised-landscape-v1", matrix_signature_s2)', source)
+        self.assertIn('cache_token=("supervised-colocalization-v1", coloc_signature_s2)', source)
+        self.assertIn('key_prefix="t8_supervised_statistics"', source)
+        self.assertIn('"Performance — current co-localization query/cache retrieval: "', source)
+        self.assertIn('figure_export_col_s2, class_export_col_s2, bed_export_col_s2 = st.columns(3)', source)
+        self.assertIn('key_prefix="t8_supervised_group_beds"', source)
+        self.assertIn('"Significant in Target",\n                                    "Significant in Background",\n                                    "Not Significant"', source)
+
+        shell_source = (PROJECT_ROOT / "peaksig" / "ui_shell.py").read_text(encoding="utf-8")
+        self.assertNotIn("Figure files are generated only when requested.", shell_source)
+        self.assertNotIn("The complete CSV is generated only when requested.", source)
 
     def test_context_driver_defaults_and_overlay_labels(self):
         context_source = (PROJECT_ROOT / "views" / "tab8_gwas.py").read_text(encoding="utf-8")
@@ -435,6 +630,7 @@ render_focused_motif_overlay(
                 "[Pseudo]bulk Profiling",
                 "Epigenetic Context Explorer",
                 "Genome Build Conversion",
+                "rsID to BED Conversion",
                 "TCGA Expression Explorer",
                 "Manual & tutorials",
             } <= {button.label for button in app.button}
@@ -485,10 +681,10 @@ render_focused_motif_overlay(
         pattern_source = (PROJECT_ROOT / "views" / "tab3_multi.py").read_text(encoding="utf-8")
         pseudobulk_source = (PROJECT_ROOT / "views" / "tab4_pseudobulk.py").read_text(encoding="utf-8")
 
-        self.assertIn("annotation_col_mb, display_col_mb = st.columns(2", pattern_source)
-        self.assertIn("sample_display_host_mb = st.container()", pattern_source)
-        self.assertIn("annotation_col_pb, display_col_pb = st.columns(2", pseudobulk_source)
-        self.assertIn("sample_display_host_pb = st.container()", pseudobulk_source)
+        self.assertIn('st.expander("Sample labels & metadata (optional)"', pattern_source)
+        self.assertIn("annotation_col_mb, sample_display_host_mb = st.columns", pattern_source)
+        self.assertIn('st.expander("Sample labels & metadata (optional)"', pseudobulk_source)
+        self.assertIn("annotation_col_pb, sample_display_host_pb = st.columns", pseudobulk_source)
         self.assertNotIn(
             "Display and annotation controls become available after",
             pattern_source + pseudobulk_source,
@@ -498,18 +694,131 @@ render_focused_motif_overlay(
         app = self.authenticated_app()
         next(button for button in app.button if button.label == "Pattern Enrichment").click()
         app.run(timeout=90)
-        self.assertIn("Infer Cohort / Group from Filename", [item.label for item in app.checkbox])
-        self.assertIn("X-axis Sample Label Format", [item.label for item in app.selectbox])
+        sample_panel = next(panel for panel in app.expander if panel.label == "Sample labels & metadata (optional)")
+        self.assertIn("Infer Cohort / Group from Filename", [item.label for item in sample_panel.checkbox])
+        self.assertIn("Heatmap labels", [item.label for item in sample_panel.selectbox])
+        self.assertIn("Sample metadata (CSV/TSV)", [item.label for item in sample_panel.file_uploader])
+        self.assertFalse(any(item.value.startswith("Preview") for item in app.caption))
+
+        long_name = "LUSC_" + "LongSampleIdentifier" * 5 + ".bed"
+        app.session_state["_peaksig_workflow_uploads"]["mb_beds_in_0"] = [
+            {"name": long_name, "data": b"chr1\t1\t10\n"},
+            {"name": "LUAD_other.bed", "data": b"chr1\t2\t11\n"},
+        ]
+        app.selectbox(key="mb_label_mode_choice").select("Custom Delimited Positions")
+        app.checkbox(key="mb_infer_cohort_check").check()
+        app.run(timeout=90)
+        captions = [item.value for item in app.caption]
+        self.assertIn("Using 2 previously loaded files.", captions)
+        preview = next(value for value in captions if value.startswith("Preview:"))
+        self.assertIn("…", preview)
+        self.assertIn("Group: `LUSC`", preview)
+        self.assertNotIn(long_name, preview)
         self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
 
         next(button for button in app.button if button.label == "[Pseudo]bulk Profiling").click()
         app.run(timeout=90)
+        sample_panel = next(panel for panel in app.expander if panel.label == "Sample labels & metadata (optional)")
         self.assertIn(
-            "Infer Cohort / Group from Matrix Column Names",
-            [item.label for item in app.checkbox],
+            "Infer cohort from column names",
+            [item.label for item in sample_panel.checkbox],
         )
-        self.assertIn("X-axis Sample Label Format", [item.label for item in app.selectbox])
+        self.assertIn("Heatmap labels", [item.label for item in sample_panel.selectbox])
+        self.assertIn("Sample metadata (CSV/TSV)", [item.label for item in sample_panel.file_uploader])
+        self.assertFalse(any(item.value.startswith("Preview") for item in app.caption))
         self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+
+    def test_pseudobulk_compact_settings_keep_column_based_labels_and_metadata(self):
+        app = self.authenticated_app()
+        app.button(key="workflow_nav_pseudobulk").click().run(timeout=90)
+        long_label = "LUAD_" + "LongSampleIdentifier" * 5
+        values = "".join(f"chr1:{i * 10 + 1}-{i * 10 + 10}\t{i:.1f}\t{i * 0.4:.2f}\n" for i in range(1, 17))
+        content = f"Peak\t{long_label}\tLUSC_second\n{values}".encode()
+        app.file_uploader(key="pb_pure_cont_in").set_value(("matrix.tsv", content, "text/tab-separated-values"))
+        app.selectbox(key="pb_label_mode_choice").select("Custom Delimited Positions")
+        app.checkbox(key="pb_infer_cohort_check").check()
+        app.button(key="pb_step1_load_matrix_btn").click().run(timeout=90)
+        self.assertEqual(list(app.session_state["pb_cont_mat"].columns), [long_label, "LUSC_second"])
+        preview = next(item.value for item in app.caption if item.value.startswith("Preview:"))
+        self.assertIn("…", preview)
+        self.assertIn("Group: `LUAD`", preview)
+        self.assertNotIn(long_label, preview)
+        self.assertNotIn("matrix.tsv", preview)
+
+        metadata = f"Sample,Cohort,Label\n{long_label},A,First\nLUSC_second,B,Second\n".encode()
+        app.file_uploader(key="pb_meta_upload").set_value(("samples.csv", metadata, "text/csv"))
+        app.button(key="pb_step1_load_matrix_btn").click().run(timeout=90)
+        app.selectbox(key="pb_lbl_col_choice").select("Label").run(timeout=90)
+        bindings = app.session_state["pb_custom_metadata"]
+        self.assertEqual(bindings.loc[long_label, "Group"], "A")
+        self.assertEqual(bindings.loc[long_label, "Display_Label"], "First")
+        self.assertFalse(any(item.value.startswith("Preview") for item in app.caption))
+        self.assertEqual(len(app.error), 0, [item.value for item in app.error])
+        self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+
+    def test_privacy_configuration(self):
+        config_path = PROJECT_ROOT / ".streamlit" / "config.toml"
+        with config_path.open("rb") as handle:
+            config = tomllib.load(handle)
+        self.assertIs(config["browser"]["gatherUsageStats"], False)
+        self.assertIs(config["server"]["enableXsrfProtection"], True)
+        self.assertEqual(config["server"]["disconnectedSessionTTL"], 300)
+        shell_source = (PROJECT_ROOT / "peaksig" / "ui_shell.py").read_text(encoding="utf-8")
+        self.assertNotIn("render_cookie_banner", shell_source)
+
+    def test_landing_description_and_privacy_notices(self):
+        app = self.authenticated_app()
+        landing_copy = [item.value for item in app.markdown]
+        intro = next(i for i, value in enumerate(landing_copy) if "helps you interpret genomic regions" in value)
+        guide = next(i for i, value in enumerate(landing_copy) if "Which PeakSig workflow should I use?" in value)
+        self.assertLess(intro, guide)
+        self.assertFalse(any("QUICK RULE" in value for value in landing_copy))
+        self.assertTrue(
+            any("one essential session cookie" in item.value for item in app.sidebar.caption)
+        )
+
+        next(button for button in app.sidebar.button if button.key == "workflow_nav_privacy").click()
+        app.run()
+        self.assertEqual(app.session_state["_peaksig_workflow_route"], "info_help")
+        self.assertIn("PeakSig privacy & data retention", [item.value for item in app.subheader])
+        self.assertTrue(
+            any("`_streamlit_xsrf`" in item.value and "does not use tracking cookies" in item.value
+                for item in app.markdown)
+        )
+        self.assertFalse(any("cookies-privacy-policy" in item.value for item in (*app.markdown, *app.caption)))
+        self.assertTrue(
+            any("within five minutes" in item.value and "Download any results" in item.value
+                for item in app.markdown)
+        )
+        self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+
+    def test_locus_usage_counts_only_analysis_attempts(self):
+        from peaksig.usage_metrics import read_weekly_usage
+
+        with tempfile.TemporaryDirectory() as private_dir:
+            path = Path(private_dir) / "weekly.sqlite3"
+            with patch.dict(os.environ, {"PEAKSIG_USAGE_DB": str(path)}):
+                app = self.authenticated_app()
+                next(button for button in app.sidebar.button if button.label == "Locus Explorer").click().run()
+                self.assertFalse(path.exists())
+                search = lambda: next(button for button in app.button if button.label == "🚀 Search Locus")
+
+                app.text_input(key="sl_loc_input").set_value("invalid")
+                search().click().run()
+                self.assertFalse(path.exists())
+
+                app.text_input(key="sl_loc_input").set_value("chr1:10-20")
+                empty_result = pd.DataFrame(columns=["track_bins_total", "exact_overlap_query_peaks"])
+                with patch("views.tab7_single_locus.run_peaksig", return_value=empty_result):
+                    search().click().run()
+                    app.run()  # A normal rerun must not count the previous search again.
+                with patch("views.tab7_single_locus.run_peaksig", side_effect=RuntimeError("test failure")):
+                    search().click().run()
+
+                rows = read_weekly_usage()
+                self.assertEqual({(row[1], row[2], row[-1]) for row in rows},
+                                 {("single_locus", 0, 1), ("single_locus", 1, 1)})
+                self.assertFalse(app.exception, [item.message for item in app.exception])
 
     def test_small_fix_controls_and_public_landing_message(self):
         shell_source = (PROJECT_ROOT / "peaksig" / "ui_shell.py").read_text(encoding="utf-8")
@@ -522,9 +831,6 @@ render_focused_motif_overlay(
         gene_source = (PROJECT_ROOT / "views" / "tab5_genefilter.py").read_text(encoding="utf-8")
 
         self.assertNotIn('st.popover("Export workspace"', shell_source)
-        self.assertIn("render_cookie_banner", shell_source)
-        self.assertIn("https://www.hcemm.eu/cookies-privacy-policy/", shell_source)
-        self.assertIn("peaksig_cookie_consent", shell_source)
         self.assertIn("free and open to all users", landing_source)
         self.assertIn(
             "Tutorials, input, figures tutorials and manuals can be found",
@@ -544,11 +850,8 @@ render_focused_motif_overlay(
             'available_methods = ["K-Means (Default)", "Dynamic Tree Cut (DTC)"]',
             context_source,
         )
-        self.assertIn('"Maximum peaks to analyze"', pattern_source)
-        self.assertIn(
-            'maximum_peak_limit = 25000 if selected_method == "Dynamic Tree Cut (DTC)" else 100000',
-            pattern_source,
-        )
+        self.assertIn('"Maximum patterns to analyze"', pattern_source)
+        self.assertIn("max_value=25_000", pattern_source)
         self.assertIn('max_variable_peaks = min(25000, len(mat))', pseudobulk_source)
         self.assertIn('"BED Generation"', gene_source)
         self.assertNotIn("BED Generation & Background Settings", gene_source)
@@ -583,68 +886,6 @@ render_focused_motif_overlay(
         self.assertIn("target_prototypes = valid_prototypes", pattern_source)
         self.assertIn("target_clusters = valid_clusters", pseudobulk_source)
 
-    def test_pattern_peak_cap_is_applied_after_filtering_and_uses_seed(self):
-        from views.tab3_multi import _filter_and_downsample_pattern_peaks
-
-        matrix = pd.DataFrame(
-            {
-                "sample_a": [1] * 12 + [1, 1, 0],
-                "sample_b": [0] * 12 + [1, 1, 0],
-            },
-            index=[f"peak_{index}" for index in range(15)],
-        )
-        first, filtered_count = _filter_and_downsample_pattern_peaks(
-            matrix,
-            min_active=1,
-            max_active=1,
-            maximum_peaks=5,
-            seed=17,
-        )
-        second, repeated_count = _filter_and_downsample_pattern_peaks(
-            matrix,
-            min_active=1,
-            max_active=1,
-            maximum_peaks=5,
-            seed=17,
-        )
-        self.assertEqual(filtered_count, 12)
-        self.assertEqual(repeated_count, 12)
-        self.assertEqual(len(first), 5)
-        self.assertEqual(list(first.index), list(second.index))
-        self.assertTrue((first.sum(axis=1) == 1).all())
-
-    def test_pattern_kmeans_uses_binary_matrix_without_pca(self):
-        from sklearn.cluster import KMeans
-        from views.tab3_multi import _fit_binary_pattern_kmeans
-
-        matrix = pd.DataFrame(
-            {
-                "sample_a": [1, 1, 0, 0, 1, 0],
-                "sample_b": [1, 0, 1, 0, 1, 0],
-                "sample_c": [0, 0, 1, 1, 0, 1],
-            },
-            index=[f"peak_{index}" for index in range(6)],
-        )
-        observed = _fit_binary_pattern_kmeans(matrix, clusters=2, seed=23)
-        expected = KMeans(
-            n_clusters=2,
-            random_state=23,
-            n_init=25,
-        ).fit_predict(matrix.to_numpy(dtype=float)) + 1
-        np.testing.assert_array_equal(observed, expected)
-
-        source = (PROJECT_ROOT / "views" / "tab3_multi.py").read_text(encoding="utf-8")
-        helper_call = source.index("raw_labels = _fit_binary_pattern_kmeans")
-        branch_start = source.rfind(
-            'if selected_method == "K-Means (Default)"', 0, helper_call
-        )
-        branch_end = source.index(
-            'elif selected_method == "Dynamic Tree Cut (DTC)"', helper_call
-        )
-        kmeans_branch = source[branch_start:branch_end]
-        self.assertIn("_fit_binary_pattern_kmeans", kmeans_branch)
-        self.assertNotIn("latent_space", kmeans_branch)
-
     def test_pattern_defaults_and_examples_use_requested_cluster_settings(self):
         source = (PROJECT_ROOT / "views" / "tab3_multi.py").read_text(encoding="utf-8")
         self.assertIn(
@@ -657,7 +898,47 @@ render_focused_motif_overlay(
         ]
         self.assertIn('"mb_kmeans_k": 2', common_state)
         self.assertIn('"mb_max_k": 6', common_state)
-        self.assertIn('"mb_max_peaks": 10000', common_state)
+        self.assertIn('"mb_max_patterns": PATTERN_DEFAULT_MAX_PATTERNS', common_state)
+        self.assertIn('"mb_min_k": 2', common_state)
+        tf_state = source[source.index('args=("pattern_tf",)'):source.index('example_two_col.button(')]
+        self.assertIn('**common_pattern_state,\n                    "mb_min_k": 3', tf_state)
+
+    def test_pattern_heatmap_retains_loci_and_supports_custom_top_annotations(self):
+        samples = ["A", "B", "C", "D"]
+        rows = np.repeat([[1, 1, 0, 0], [0, 1, 1, 0], [1, 0, 1, 0]], [1200, 1100, 20], axis=0)
+        app = self.authenticated_app()
+        app.session_state["_peaksig_workflow_route"] = "multi_sample"
+        app.session_state["mb_step1_done"] = True
+        app.session_state["mb_consensus_df"] = pd.DataFrame(
+            rows, columns=samples, index=[f"chr1:{i}-{i+1}" for i in range(len(rows))]
+        )
+        app.session_state["mb_raw_meta_df"] = pd.DataFrame({
+            "Sample": samples, "Cohort": ["X", "X", "Y", "Y"], "Stage": ["I", "II", "I", "II"],
+        })
+        app.run(timeout=90)
+        self.assertEqual(app.number_input(key="mb_max_patterns").value, 20_000)
+        app.selectbox(key="mb_clustering_method").set_value("Dynamic Tree Cut (DTC)").run(timeout=90)
+        self.assertEqual(app.slider(key="mb_dtc_cut_slider_v5").value, 0.85)
+        self.assertEqual(app.slider(key="mb_dtc_deepsplit_v2").value, 0)
+        app.selectbox(key="mb_clustering_method").set_value("K-Means (Default)").run(timeout=90)
+        app.multiselect(key="mb_top_annotation_fields").set_value(["Stage"])
+        app.number_input(key="mb_max_patterns").set_value(2)
+        app.button(key="mb_run_cluster_btn").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+        assignments = app.session_state["mb_cluster_df"]
+        self.assertEqual(len(assignments), len(rows))
+        self.assertEqual(assignments["assignment"].value_counts().to_dict(), {"fitted": 2300, "weak match": 20})
+        figure = app.session_state["mb_heatmap_fig"]
+        self.assertTrue(any(trace.name == "II" and trace.legendgrouptitle.text == "Stage" for trace in figure.data))
+        self.assertTrue(any(trace.legendgroup == "prototype-profile" for trace in figure.data))
+        standalone_strips = [tuple(trace.x) for trace in figure.data if trace.type == "heatmap" and len(trace.x) == 1]
+        self.assertEqual(standalone_strips, [("Cluster",)])
+        profile_labels = [annotation for annotation in figure.layout.annotations if annotation.xref.endswith(" domain")]
+        self.assertEqual([item.text for item in profile_labels], ["<b>P1</b>", "<b>P2</b>"])
+        self.assertTrue(all(item.font.color == "#000000" for item in profile_labels))
+        borders = [shape for shape in figure.layout.shapes if shape.type == "rect"]
+        self.assertEqual(len(borders), 3)  # Group, custom Stage, and prototype summary.
+        self.assertIsNotNone(app.session_state["_peaksig_static_heatmap::mb_primary_heatmap"]["png"])
 
     def test_packaged_pseudobulk_example_uses_requested_filter_and_tree_settings(self):
         source = (PROJECT_ROOT / "views" / "tab4_pseudobulk.py").read_text(encoding="utf-8")
@@ -1060,6 +1341,7 @@ render_tab5(st.container(), show_header=False)
             "pseudobulk",
             "gwas",
             "liftover",
+            "rsid_converter",
             "tcga",
             "manual",
         ):
@@ -1102,6 +1384,7 @@ render_tab5(st.container(), show_header=False)
             EXAMPLES,
             example_download_payload,
             example_paths,
+            example_sample_metadata_path,
             example_text,
         )
 
@@ -1131,8 +1414,23 @@ render_tab5(st.container(), show_header=False)
             EXAMPLES["reference_sclc"].input_summary,
             "One SCLC H3K27ac enhancer BED file.",
         )
-        self.assertEqual(len(example_paths("pattern_tf")), 10)
-        self.assertEqual(len(example_paths("pattern_histone")), 10)
+        pattern_paths = example_paths("pattern_tf")
+        self.assertEqual(len(pattern_paths), 10)
+        self.assertEqual(pattern_paths, example_paths("pattern_histone"))
+        self.assertTrue(all(path.parent.name == "tcga_atac_replicate_consensus_expand501" for path in pattern_paths))
+        pattern_meta_path = example_sample_metadata_path("pattern_tf")
+        self.assertEqual(pattern_meta_path, example_sample_metadata_path("pattern_histone"))
+        pattern_metadata = pd.read_csv(pattern_meta_path)
+        self.assertEqual(pattern_metadata["Sample_ID"].tolist(), [path.stem for path in pattern_paths])
+        self.assertEqual(pattern_metadata["Cohort"].value_counts().to_dict(), {"LUAD": 5, "LUSC": 5})
+        self.assertTrue(pattern_metadata["Display_Label"].is_unique)
+        self.assertTrue(pattern_metadata["Source_Track"].str.endswith("_replicate_consensus_expanded501").all())
+        prostate_bed, = example_paths("context_prostate")
+        prostate_data, prostate_name, prostate_mime = example_download_payload("context_prostate")
+        self.assertEqual(prostate_name, "Prostate_cancer_risk_loci_nat_gen_2023.bed")
+        self.assertEqual(prostate_data, prostate_bed.read_bytes())
+        self.assertEqual(prostate_mime, "text/plain")
+        self.assertEqual(len(prostate_data.splitlines()), 451)
         self.assertEqual(
             len(parse_rsid_text(example_text("context_prostate_rsids"))),
             451,
@@ -1149,7 +1447,8 @@ render_tab5(st.container(), show_header=False)
         self.assertEqual(archive_name, "peaksig_pattern_tf_example.zip")
         self.assertEqual(archive_mime, "application/zip")
         with ZipFile(BytesIO(archive_data)) as archive:
-            self.assertEqual(len(archive.namelist()), 10)
+            self.assertEqual(archive.namelist(), [path.name for path in pattern_paths] + [pattern_meta_path.name])
+            self.assertEqual(archive.read(pattern_meta_path.name), pattern_meta_path.read_bytes())
 
     def test_reference_colocalization_ranking_bed_parsing_and_row_groups(self):
         from io import BytesIO
@@ -1216,6 +1515,7 @@ render_tab5(st.container(), show_header=False)
         self.assertIn("Coordinate", cluster_trace.hovertemplate)
         self.assertEqual(matrix_trace.customdata[2][1], "chr1:2-3")
         self.assertIn("Coordinate", matrix_trace.hovertemplate)
+        self.assertEqual(figure.layout.yaxis2.matches, "y")
 
         archive_data = _cluster_bed_archive(matrix, labels)
         with ZipFile(BytesIO(archive_data)) as archive:
@@ -1349,6 +1649,68 @@ render_factor_annotation_scope(
         self.assertIn('"Dynamic Tree Cut (DTC)"', coloc_source)
         self.assertIn('"🧬 Run co-localization analysis"', coloc_source)
 
+    def test_reference_colocalization_filters_zero_overlap_by_default_and_can_keep_all_loci(self):
+        from views import reference_colocalization as coloc
+
+        retained, total = 15_000, 20_017
+        app = AppTest.from_string(f"""
+import pandas as pd
+from views.reference_colocalization import render_reference_colocalization
+
+bed = ''.join(f'chr1\\t{{i}}\\t{{i + 1}}\\n' for i in range({total})).encode()
+render_reference_colocalization(
+    key_prefix='test_coloc', current_input='test.bed', input_files={{'test.bed': bed}},
+    enrichment_results={{'test.bed': pd.DataFrame({{
+        'track_name': ['track-a'], 'Factor': ['AR'], 'giggle_score': [1.0],
+    }})}}, active_database='Test DB', metric_column='giggle_score',
+)
+""")
+        counts = []
+
+        def fake_matrix(_, bed, *_args):
+            loci, _ = coloc._normalise_bed_coordinates(bed)
+            counts.append(len(loci))
+            return pd.DataFrame({"track-a": np.arange(len(loci)) < retained}, index=loci), ("AR",)
+
+        with patch.object(coloc, "db_config", {"Test DB": {"path": "unused"}}), patch.object(
+            coloc, "_selected_track_matrix", side_effect=fake_matrix,
+        ):
+            app.run(timeout=30)
+            self.assertNotIn("Maximum loci in heatmap", [item.label for item in app.number_input])
+            self.assertTrue(app.checkbox(key="test_coloc_exclude_zero_overlap").value)
+            app.selectbox(key="test_coloc_method").select("Pattern ordering (no groups)").run(timeout=30)
+            app.button(key="test_coloc_run_btn").click().run(timeout=30)
+            self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+            result = app.session_state["test_coloc_result"]
+            self.assertEqual(len(result["matrix"]), retained)
+            self.assertEqual(counts, [total])
+            self.assertNotIn("static_heatmap", result)
+            self.assertEqual(len(app.get("plotly_chart")), 2)
+            self.assertIn("Excluded 5,017 loci with zero overlap", " ".join(item.value for item in app.caption))
+
+            app.checkbox(key="test_coloc_exclude_zero_overlap").uncheck()
+            app.button(key="test_coloc_run_btn").click().run(timeout=30)
+            self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+            result = app.session_state["test_coloc_result"]
+            self.assertEqual(len(result["matrix"]), total)
+            self.assertTrue(result["static_heatmap"][0].startswith(b"\x89PNG"))
+            self.assertEqual(len(app.get("plotly_chart")), 1)  # Only the summary stays interactive.
+
+    def test_reference_colocalization_tree_fit_is_bounded_but_assigns_all_loci(self):
+        from views import reference_colocalization as coloc
+
+        matrix = pd.DataFrame({"AR": [0, 0, 2, 1, 0, 100, 98, 99, 100, 100]})
+        with patch.object(coloc, "REFERENCE_COLOC_DTC_FIT_LIMIT", 4), patch.object(
+            coloc, "linkage", wraps=coloc.linkage,
+        ) as tree:
+            labels, order = coloc._cluster_rows(matrix, "Dynamic Tree Cut (DTC)", min_group_size=1)
+        self.assertEqual(len(tree.call_args.args[0]), 4)
+        self.assertEqual(sorted(order.tolist()), list(range(len(matrix))))
+        np.testing.assert_array_equal(labels, [2] * 5 + [1] * 5)
+        self.assertFalse(coloc._use_static_colocalization_heatmap(pd.DataFrame(np.zeros((15_000, 1)))))
+        self.assertTrue(coloc._use_static_colocalization_heatmap(pd.DataFrame(np.zeros((15_001, 1)))))
+        self.assertTrue(coloc._use_static_colocalization_heatmap(pd.DataFrame(np.zeros((10_000, 101)))))
+
     def test_heatmap_revision_defaults_and_factor_group_summary(self):
         from views.tab8_gwas import generate_factor_overlap_by_group
         from views.reference_colocalization import (
@@ -1414,6 +1776,7 @@ render_factor_annotation_scope(
         self.assertEqual(len(annotation_traces), 1)
         self.assertFalse(grouped_heatmap.layout.xaxis3.showline)
         self.assertFalse(grouped_heatmap.layout.yaxis3.showline)
+        self.assertEqual(grouped_heatmap.layout.yaxis4.matches, "y3")
         self.assertEqual(
             [trace.name for trace in grouped_heatmap.data if trace.showlegend],
             ["Breast", "Lung"],
@@ -1438,10 +1801,10 @@ render_factor_annotation_scope(
             np.array([1, 2]),
             "K-Means",
         )
-        self.assertEqual(annotation_overlap_heatmap.layout.xaxis4.tickfont.size, 9)
+        self.assertEqual(annotation_overlap_heatmap.layout.xaxis4.tickfont.size, 16)
         self.assertFalse(any(trace.showlegend for trace in annotation_overlap_heatmap.data))
 
-        self.assertEqual(grouped_heatmap.layout.xaxis4.tickfont.size, 7)
+        self.assertEqual(grouped_heatmap.layout.xaxis4.tickfont.size, 16)
         self.assertLess(grouped_heatmap.layout.legend.y, -0.4)
 
         self.assertEqual(
@@ -1465,6 +1828,7 @@ render_factor_annotation_scope(
         self.assertEqual(list(grouped_summary.data[0].y), ["Breast", "Lung"])
         self.assertEqual(list(grouped_summary.data[0].x), [50.0, 75.0])
         self.assertEqual(list(grouped_summary.data[1].x), [50.0, 25.0])
+        self.assertEqual(grouped_summary.layout.legend.font.size, 14)
 
         pattern_source = (PROJECT_ROOT / "views" / "tab3_multi.py").read_text(encoding="utf-8")
         pseudobulk_source = (PROJECT_ROOT / "views" / "tab4_pseudobulk.py").read_text(encoding="utf-8")
@@ -1739,6 +2103,33 @@ st.button(
         )
         self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
 
+    def test_context_matrix_sparsity_is_collapsed_and_used_when_building(self):
+        app = self.authenticated_app()
+        app.button(key="workflow_nav_gwas").click().run(timeout=90)
+        panel = next(item for item in app.expander if item.label == "Matrix sparsity")
+        self.assertFalse(panel.proto.expanded)
+        self.assertTrue(panel.checkbox[0].value)
+        self.assertEqual(panel.slider[0].value, 95)
+        self.assertFalse(any("Single-base loci are supported" in item.value for item in app.caption))
+
+        loci = [f"chr1:{i}-{i + 1}" for i in range(4)]
+        bed = "".join(f"chr1\t{i}\t{i + 1}\n" for i in range(4)).encode()
+        matrix = pd.DataFrame({"common": [1, 1, 1, 0], "rare": [1, 0, 0, 0]}, index=loci)
+        metadata = pd.DataFrame({"track_name": ["common", "rare"], "Factor": ["X", "Y"], "Organ": ["A", "B"]})
+        app.file_uploader(key="t8_bed_file").set_value(("single-bases.bed", bed, "text/plain"))
+        panel.checkbox[0].uncheck()
+        panel.slider[0].set_value(50)
+        with patch("views.tab8_gwas._build_context_reference_matrix", return_value=matrix), patch(
+            "views.tab8_gwas.get_cached_metadata_for_db", return_value=metadata,
+        ):
+            app.button(key="t8_btn_run").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+        self.assertEqual(len(app.error), 0, [item.value for item in app.error])
+        settings = app.session_state["t8_matrix_filter_settings"]
+        self.assertFalse(settings["drop_zero_rows"])
+        self.assertEqual(settings["max_zero_pct"], 0.50)
+        pd.testing.assert_frame_equal(app.session_state["t8_filtered_base_matrix"], matrix[["common"]])
+
     def test_context_explorer_analysis_workflow_excludes_motif_analysis(self):
         app = self.authenticated_app()
         app.session_state["_peaksig_workflow_route"] = "gwas"
@@ -1792,6 +2183,36 @@ st.button(
         saved_context = app.session_state["_peaksig_workflow_states"]["gwas"]
         self.assertNotIn("t8_prepare_matrix_annotations", saved_context)
         self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+
+    def test_context_large_display_preserves_fitted_assignments(self):
+        n_loci = 200_000
+        columns = [f"track_{i}" for i in range(7)]
+        metadata = pd.DataFrame({
+            "track_name": columns,
+            "Factor": ["H3K27ac"] * len(columns),
+            "Organ": [f"Organ {i}" for i in range(len(columns))],
+        })
+        values = np.ones((n_loci, len(columns)), dtype=np.uint8)
+        rows = np.arange(n_loci)
+        values[rows, rows % len(columns)] = 0
+        matrix = pd.DataFrame(values, index=[f"chr1:{i}-{i+1}" for i in rows], columns=columns)
+        app = self.authenticated_app()
+        app.session_state["_peaksig_workflow_route"] = "gwas"
+        app.session_state["t8_executed"] = True
+        app.session_state["t8_active_db"] = "ENCODE Histone"
+        app.session_state["t8_filtered_base_matrix"] = matrix
+        app.session_state["t8_dist_show_pts"] = False
+        with patch("views.tab8_gwas.get_cached_metadata_for_db", return_value=metadata):
+            app.run(timeout=90)
+            app.number_input(key="t8_heatmap_max_rows").set_value(200_000)
+            app.number_input(key="t8_max_peaks").set_value(1000)
+            app.button(key="t8_run_cluster_btn").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+        self.assertEqual(len(app.session_state["t8_cluster_df"]), 1000)
+        figure = app.session_state["t8_heatmap_fig"]
+        largest = max((trace for trace in figure.data if trace.type == "heatmap"), key=lambda t: t.z.size)
+        self.assertEqual(largest.z.shape[0], n_loci)
+        self.assertIn("199,000 assigned for display only", figure.layout.title.text)
 
     def test_pseudobulk_heatmap_handles_constant_sample_column(self):
         app = self.authenticated_app()
@@ -1865,9 +2286,9 @@ st.button(
         cached_upload = app.session_state["_peaksig_workflow_uploads"]["mb_binary_file_0"][0]
         self.assertEqual(cached_upload["name"], "persisted-matrix.tsv")
         self.assertEqual(cached_upload["data"], matrix_bytes)
-        self.assertTrue(
-            any("Using previously loaded input: persisted-matrix.tsv" in item.value for item in app.caption)
-        )
+        captions = [item.value for item in app.caption]
+        self.assertIn("Using 1 previously loaded file.", captions)
+        self.assertFalse(any("persisted-matrix.tsv" in caption for caption in captions))
         self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
 
     def test_key_controls_for_every_workflow_exist(self):
@@ -1881,6 +2302,7 @@ st.button(
             "pseudobulk",
             "gene_centric",
             "liftover",
+            "rsid_converter",
             "single_locus",
             "gwas",
             "tcga",
@@ -1900,6 +2322,7 @@ st.button(
             "📥 Load Matrix & Metadata",
             "🚀 Run Analysis",
             "🚀 Run Lift Over",
+            "Convert rsIDs to BED",
             "🚀 Search Locus",
             "📈 Run Kaplan-Meier Analysis for ACC",
         }
@@ -1908,6 +2331,7 @@ st.button(
             "Upload Continuous Count/Signal Matrix (TSV, CSV, or .GZ)",
             "Upload Target Gene List",
             "Upload BED file to Lift Over",
+            "Upload rsID list",
             "Upload BED/narrowPeak/broadPeak/VCF (hg38):",
         }
         self.assertTrue(expected_buttons <= button_labels, expected_buttons - button_labels)
@@ -1916,6 +2340,31 @@ st.button(
             allowed_types = set(uploader.allowed_type or [])
             self.assertIn("narrowPeak", allowed_types, uploader.label)
             self.assertIn("broadPeak", allowed_types, uploader.label)
+
+    def test_rsid_conversion_utility_maps_and_expands_hg38_intervals(self):
+        app = self.authenticated_app()
+        app.session_state["_peaksig_workflow_route"] = "rsid_converter"
+        app.run(timeout=90)
+
+        self.assertIn("Paste dbSNP rsIDs", [item.label for item in app.text_area])
+        self.assertIn("Upload rsID list", [item.label for item in app.file_uploader])
+        number_inputs = {item.label: item.value for item in app.number_input}
+        self.assertEqual(number_inputs["Upstream of start (bp)"], 25)
+        self.assertEqual(number_inputs["Downstream of end (bp)"], 25)
+
+        next(item for item in app.text_area if item.label == "Paste dbSNP rsIDs").set_value(
+            "rs775809821"
+        )
+        app.run(timeout=90)
+        next(item for item in app.button if item.label == "Convert rsIDs to BED").click()
+        app.run(timeout=90)
+
+        result = app.session_state["rsid_conversion_result"]
+        self.assertEqual(result["bed"], b"chr1\t9993\t10045\trs775809821\n")
+        self.assertEqual(result["input_count"], 1)
+        self.assertEqual(result["mapped_id_count"], 1)
+        self.assertIn("Download hg38 BED", [item.label for item in app.get("download_button")])
+        self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
 
     def test_single_locus_executes_real_engine(self):
         app = self.authenticated_app()
@@ -1982,6 +2431,8 @@ st.button(
                     "broad_tissue": ["Male Reproductive"] * 4,
                     "tissue": ["Prostate"] * 4,
                     "biotype": ["Cancer cell line"] * 4,
+                    "classification": ["cell line"] * 4,
+                    "cancer": ["Cancer"] * 4,
                 }
             )
         }
@@ -1989,6 +2440,17 @@ st.button(
         labels = [item.label for item in app.selectbox]
         self.assertIn("Target Factor", labels)
         self.assertIn("Grouping Annotation", labels)
+        filters = next(panel for panel in app.expander if panel.label == "Annotation filters")
+        self.assertIn("Filter Grouping Annotation", [item.label for item in filters.selectbox])
+        self.assertIn("Cancer status to keep", [item.label for item in filters.selectbox])
+        self.assertIn("Fill categories to keep", [item.label for item in filters.multiselect])
+        settings = next(panel for panel in app.expander if panel.label == "🎨 Plot settings")
+        self.assertIn("Select Plotting Metric", [item.label for item in settings.selectbox])
+        header = next(item.proto.body for item in app.get("html") if '<header class="peaksig-page-header">' in item.proto.body)
+        self.assertIn(">Reference Enrichment</h1>", header)
+        self.assertIn("Compare query regions", header)
+        self.assertNotIn(">Enrichment<", header)
+        self.assertIn("**ENRICHMENT**", [item.value for item in app.sidebar.markdown])
         self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
 
     def test_sclc_single_factor_defaults_to_all_subtype_groups(self):
@@ -2031,6 +2493,9 @@ st.button(
         self.assertEqual(grouping_annotation.value, "Subtype")
         self.assertEqual(top_groups.value, 4)
         chart = next(item for item in app.get("plotly_chart") if item.key == "t1_group_box_0")
+        elements = list(app.main)
+        runtime = next(element for element in app.caption if element.value == "Execution time: 0.10 seconds")
+        self.assertGreater(elements.index(runtime), elements.index(chart))
         specification = json.loads(chart.proto.spec)
         plotted_groups = {
             value
@@ -2113,7 +2578,8 @@ st.button(
                         "FDR_qval": 0.02,
                     }
                 )
-        app.session_state["mb_enrich_res"] = pd.DataFrame(rows)
+        result_frame = pd.DataFrame(rows)
+        app.session_state["mb_enrich_res"] = result_frame
         app.run(timeout=90)
 
         selectbox_labels = [item.label for item in app.selectbox]
@@ -2127,10 +2593,63 @@ st.button(
             multiselect_labels,
         )
         self.assertIn("Top Factors/Groups", number_input_labels)
+        filters = next(panel for panel in app.expander if panel.label == "Annotation filters")
+        self.assertIn("Filter Grouping Annotation", [item.label for item in filters.selectbox])
         self.assertIn(
             "🧬 Build Focused Co-localization Matrix",
             [item.label for item in app.button],
         )
+        self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+
+        app.button(key="workflow_nav_pseudobulk").click().run(timeout=90)
+        app.session_state["pb_step3_done"] = True
+        app.session_state["pb_cluster_df"] = pd.DataFrame({"cluster": [1, 2]})
+        app.session_state["pb_step4_done"] = True
+        app.session_state["pb_active_enrich_db"] = "ENCODE Histone"
+        app.session_state["pb_enrich_res"] = result_frame
+        app.run(timeout=90)
+        self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
+        filters = next(panel for panel in app.expander if panel.label == "Annotation filters")
+        settings = next(panel for panel in app.expander if panel.label == "🎨 Plot settings")
+        self.assertIn("Filter Grouping Annotation", [item.label for item in filters.selectbox])
+        self.assertIn("Select Plotting Metric", [item.label for item in settings.selectbox])
+        self.assertEqual(app.number_input(key="pb_step4_top_groups_v2").value, 25)
+
+    def test_epigenetic_context_annotation_and_plot_settings_are_separate_per_mode(self):
+        app = AppTest.from_string("""
+import pandas as pd
+import streamlit as st
+from views.tab8_gwas import _render_context_annotation_refinement
+
+frame = pd.DataFrame({'Factor': ['AR', 'FOXA1'], 'Organ': ['Prostate', 'Liver']})
+for mode in ('unsup', 'super'):
+    st.session_state[f'{mode}_options'] = _render_context_annotation_refinement(
+        frame, factor='ALL Factors', grouping='Organ', filter_key=f'{mode}_filter',
+        boxplot_key=f'{mode}_box', metric_key=f'{mode}_metric', dot_size_key=f'{mode}_dots',
+    )
+""")
+        app.run()
+        filters = [panel for panel in app.expander if panel.label == "Annotation filters"]
+        settings = [panel for panel in app.expander if panel.label == "🎨 Plot settings"]
+        self.assertEqual(len(filters), 2)
+        self.assertEqual(len(settings), 2)
+        for panel in filters:
+            self.assertEqual([item.label for item in panel.selectbox], ["Filter Grouping Annotation"])
+        for panel in settings:
+            self.assertEqual(panel.radio[0].label, "Dot Size Represents:")
+            self.assertIn("Select Plotting Metric", [item.label for item in panel.selectbox])
+        filters[0].selectbox[0].select("Organ")
+        settings[0].radio[0].set_value("Number of Database Tracks")
+        app.run()
+        filters = [panel for panel in app.expander if panel.label == "Annotation filters"]
+        filters[0].multiselect[0].set_value(["Prostate"])
+        app.run()
+        unsup = app.session_state["unsup_options"]
+        supervised = app.session_state["super_options"]
+        self.assertEqual(unsup[0], {"column": "Organ", "values": ["Prostate"]})
+        self.assertEqual(unsup[3], "Number of Database Tracks")
+        self.assertIsNone(supervised[0])
+        self.assertEqual(supervised[3], "Enrichment Score")
         self.assertEqual(len(app.exception), 0, [item.message for item in app.exception])
 
 

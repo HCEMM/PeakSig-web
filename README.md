@@ -6,13 +6,13 @@
 
 PeakSig Website is the Streamlit interface for the PeakSig genomic-region enrichment and annotation engine. It provides reference enrichment, gene-centric analysis, locus exploration, multi-sample pattern analysis, pseudobulk profiling, and epigenetic-context workflows.
 
-This repository contains the web application only. The Rust overlap engine and BEDXP2 builder are maintained in the sibling [`peaksig_tool`](../peaksig_tool) repository. Redistributable demonstration tracks are maintained in [`example_database`](../example_database).
+This repository contains the web application. The Rust overlap engine and BEDXP2 builder are maintained in the [PeakSig command-line repository](https://github.com/HCEMM/PeakSig). The demo references are distributed separately as four BED and metadata archives.
 
 > PeakSig is a downstream analysis framework. It does not replace read alignment, quality control, normalization, peak calling, replicate-aware analysis, or differential-accessibility testing.
 
 ## Demonstration layout
 
-Place the three folders beside one another:
+Clone the repositories beside one another. Download the [four dataset ZIPs on Zenodo](https://doi.org/10.5281/zenodo.24687467) into `example_database/` (or set `PEAKSIG_EXAMPLE_DATABASE` to your download folder):
 
 ```text
 PeakSig_demo/
@@ -22,16 +22,18 @@ PeakSig_demo/
 ```
 
 The example setup script builds BEDXP2 indexes from the exported BED tracks, copies their metadata and annotations into a generated runtime directory, and writes a portable database registry.
+You do not need to download or unpack a prebuilt BEDXP2 file. See [the archive list](docs/example-databases.md#source-data).
 
 ## Quick start
 
 Requirements: Python 3.12, Rust 1.85 or newer, and approximately 5–10 GB of temporary/free space for environments and generated example indexes.
 
 ```bash
+git clone https://github.com/HCEMM/PeakSig.git peaksig_tool
+git clone https://github.com/HCEMM/PeakSig-web.git peaksig_website
 cd peaksig_website
-chmod +x setup_example_site.sh run_example_site.sh
 ./setup_example_site.sh
-./run_example_site.sh
+./run_example_site.sh --server.address 127.0.0.1
 ```
 
 Open the Streamlit address shown in the terminal, normally <http://localhost:8501>.
@@ -41,7 +43,7 @@ The initial setup:
 1. creates a local Python virtual environment;
 2. installs the pinned website dependencies;
 3. compiles the sibling PeakSig Rust tool;
-4. builds four hg38 example reference indexes;
+4. builds all four hg38 reference indexes using the same 24-chromosome sizes file;
 5. generates `example_runtime/databases/database_registry.json`;
 6. validates every executable, index, metadata table, and annotation table.
 
@@ -67,13 +69,14 @@ The four collections support the main interval-enrichment and matrix workflows. 
 
 Pages that require those resources remain visible but show a missing-resource warning. See [Example databases](docs/example-databases.md) for supported demonstrations and how to attach additional resources.
 
-Some built-in one-click examples were designed for the full ENCODE or Cistrome collections. In the compact demonstration, select one of the four installed example collections or attach the production registry before running those examples.
+Some built-in one-click examples require the full ENCODE or Cistrome collections. For a first run with the four demo archives, use the [manual SCLC test](docs/example-databases.md#recommended-first-test).
 
 ## Manual setup
 
 ```bash
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements-app.txt
+.venv/bin/python -m pip check
 
 cd ../peaksig_tool
 cargo build --release --locked
@@ -97,6 +100,7 @@ The launch script sets portable defaults. Every path can also be overridden:
 
 ```bash
 export PEAKSIG_TOOL_DIR=/path/to/peaksig_tool
+export PEAKSIG_EXAMPLE_DATABASE=/path/to/zenodo-downloads
 export PEAKSIG_BINARY=/path/to/peaksig
 export PEAKSIG_MATRIX_BINARY=/path/to/peaksig_matrix
 export PEAKSIG_DB_DIR=/path/to/databases
@@ -116,4 +120,4 @@ export PEAKSIG_CHROME_PATH=/path/to/chrome-or-chromium
 
 ## Version, citation, and license
 
-The current demonstration draft is **v0.1.0**. Citation and software-license information should be added when the PeakSig manuscript and public repositories are released. Until a license is added, the source remains under the default copyright terms of its authors.
+The current demonstration version is **v0.1.0**. The website is licensed under the [GNU General Public License, version 3](LICENSE.txt). For the example datasets, cite [Databases for PeakSig on Zenodo](https://doi.org/10.5281/zenodo.24687467).

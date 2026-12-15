@@ -8,10 +8,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from scipy.spatial.distance import pdist
-from scipy.cluster.hierarchy import linkage, dendrogram, fcluster
+from scipy.cluster.hierarchy import linkage, dendrogram
 from scipy.stats import chi2
-from sklearn.cluster import KMeans
-from sklearn.decomposition import PCA
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -22,14 +20,21 @@ import matplotlib.pyplot as plt
 import matplotlib.colors
 
 from config import db_config
-from peaksig.heatmap_rendering import render_adaptive_heatmap
+from peaksig.exceptions import InputValidationError
+from peaksig.heatmap_rendering import STATIC_HEATMAP_CELL_THRESHOLD, heatmap_cell_count, render_adaptive_heatmap
+from peaksig.pattern_clustering import (
+    PATTERN_DEFAULT_CUT_HEIGHT,
+    PATTERN_DEFAULT_DEEP_SPLIT,
+    PATTERN_DEFAULT_MAX_PATTERNS,
+    cluster_patterns,
+)
+from peaksig.plot_styling import apply_black_plot_text
 from peaksig.ui_databases import render_database_selector
+from peaksig.usage_metrics import UsageRun
 from utils import (
     build_enrichment_output,
     build_enrichment_display_table,
     build_consensus_matrix_from_bytes,
-    parse_sample_metadata,
-    format_sample_id,
     run_peaksig,
     load_database_mapping,
     add_fdr_qvalues,
@@ -40,13 +45,11 @@ from peaksig.ui_grouping import (
     add_bordered_boxplot_points,
     categorical_plot_height,
     is_single_observation_reference,
-    render_factor_grouping_controls,
+    render_cluster_enrichment_refinement,
     render_responsive_plotly_chart,
 )
 from peaksig.ui_shell import (
     persistent_file_uploader,
-    render_boxplot_controls,
-    render_minimum_boxplot_samples,
     render_reference_filters,
     render_sample_display_options,
     render_plotly_figure_downloads,
@@ -60,44 +63,59 @@ from peaksig.example_workflows import (
 )
 from views.focused_validation import render_cluster_focused_validation
 
-try:
-    import hdbscan
-    HAS_HDBSCAN = True
-except ImportError:
-    HAS_HDBSCAN = False
+
+PATTERN_HEATMAP_COLUMN_FONT_SIZE = 16
+PATTERN_HEATMAP_TITLE_FONT_SIZE = 20
+PATTERN_HEATMAP_LEGEND_FONT_SIZE = 14
+PATTERN_HEATMAP_LEGEND_TITLE_FONT_SIZE = 15
+PATTERN_HEATMAP_LEGEND_MARKER_SIZE = 12
+PATTERN_TILESIG_ROW_LIMIT = 2_000
 
 
-def _filter_and_downsample_pattern_peaks(
-    matrix: pd.DataFrame,
-    *,
-    min_active: int,
-    max_active: int,
-    maximum_peaks: int = 100_000,
-    seed: int = 42,
-) -> tuple[pd.DataFrame, int]:
-    """Filter binary peaks, then reproducibly cap the analysis at 100,000 rows."""
-    row_sums = matrix.sum(axis=1)
-    filtered = matrix[(row_sums >= int(min_active)) & (row_sums <= int(max_active))]
-    filtered_count = len(filtered)
-    if filtered_count > int(maximum_peaks):
-        filtered = filtered.sample(n=int(maximum_peaks), random_state=int(seed))
-    return filtered.copy(), filtered_count
+def _render_pattern_download(host, label, name, mime, key, build, *, token=None):
+    """Prepare large exports only when requested, scoped to the current session."""
+    cache_key = f"mb_pattern_download_{key}"
+    if token is None:
+        contents = build()
+    else:
+        cached = st.session_state.get(cache_key)
+        if host.button(
+            label.replace("Download", "Prepare"),
+            key=f"_peaksig_transient_widget::mb_{key}_prepare",
+        ):
+            with st.spinner("Preparing download…"):
+                cached = (token, build())
+                st.session_state[cache_key] = cached
+        if cached is None or cached[0] != token:
+            return
+        contents = cached[1]
+    host.download_button(label, contents, name, mime, key=f"_peaksig_transient_widget::mb_{key}_download", on_click="ignore")
 
 
-def _fit_binary_pattern_kmeans(
-    matrix: pd.DataFrame,
-    *,
-    clusters: int,
-    seed: int,
-) -> np.ndarray:
-    """Assign prototypes directly from the untransformed binary peak profiles."""
-    binary_values = matrix.to_numpy(dtype=float, copy=False)
-    model = KMeans(
-        n_clusters=int(clusters),
-        random_state=int(seed),
-        n_init=25,
-    )
-    return model.fit_predict(binary_values) + 1
+def _prototype_bed_archive(assignments):
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for group in sorted(assignments["cluster"].unique()):
+            peaks = assignments.loc[assignments["cluster"] == group, "peak_id"]
+            coords = peaks.str.extract(r"([^:]+):(\d+)-(\d+)")
+            coords[0] = coords[0].map(lambda chrom: chrom if not isinstance(chrom, str) or chrom.startswith("chr") else f"chr{chrom}")
+            name = f"prototype_{group}_peaks.bed" if group else "unassigned_peaks.bed"
+            archive.writestr(name, coords.to_csv(sep="\t", header=False, index=False))
+    return output.getvalue()
+
+
+def _pattern_archive(result, samples):
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        counts = result.pattern_table().sort_values("peak_count", ascending=False, kind="stable")
+        archive.writestr("pattern_counts.tsv", counts.to_csv(sep="\t", index=False))
+        with archive.open("binary_patterns.tsv", "w") as handle, io.TextIOWrapper(handle, encoding="utf-8", newline="") as stream:
+            batch_rows = max(1, 2_000_000 // result.n_samples)
+            for start in range(0, len(result.occurrences), batch_rows):
+                ids = np.arange(start, min(start + batch_rows, len(result.occurrences)))
+                frame = pd.DataFrame(result.binary(ids), columns=samples, index=pd.Index(ids + 1, name="pattern_id"))
+                frame.to_csv(stream, sep="\t", header=start == 0)
+    return output.getvalue()
 
 
 def render_tab3(tab_container, show_header=True):
@@ -119,21 +137,26 @@ def render_tab3(tab_container, show_header=True):
         if 'mb_uploader_counter' not in st.session_state:
             st.session_state['mb_uploader_counter'] = 0
         example_upload_key_mb = f"mb_beds_in_{st.session_state['mb_uploader_counter']}"
+        metadata_upload_key_mb = f"mb_meta_upload_{st.session_state['mb_uploader_counter']}"
 
         step_title_col, example_one_col, example_two_col, download_col = st.columns(
             [2.7, 1, 1, 1.15], vertical_alignment="center"
         )
-        step_title_col.subheader("⚡ Step 1: Ingest Binary Profiles & Sample Metadata")
+        step_title_col.subheader("⚡ Step 1: Build Binary Matrix")
         common_pattern_state = {
             "mb_input_mode_choice": "Process Multiple BED Files (Merge into Binary Matrix)",
-            "mb_infer_cohort_check": True,
+            "mb_infer_cohort_check": False,
             "mb_label_mode_choice": "Full Name",
+            "mb_id_col_choice": "Sample_ID",
+            "mb_grp_col_choice": "Cohort",
+            "mb_lbl_col_choice": "Display_Label",
+            "mb_top_annotation_fields": [],
             "mb_clustering_method": "K-Means (Default)",
             "mb_kmeans_k": 2,
             "mb_seed_s2": 42,
             "mb_min_k": 2,
             "mb_max_k": 6,
-            "mb_max_peaks": 10000,
+            "mb_max_patterns": PATTERN_DEFAULT_MAX_PATTERNS,
             "mb_focused_preferred_factors": [],
             "mb_step1_done": False,
             "mb_step2_done": False,
@@ -148,8 +171,10 @@ def render_tab3(tab_container, show_header=True):
             kwargs={
                 "description_key": "mb_example_id",
                 "upload_key": example_upload_key_mb,
+                "metadata_upload_key": metadata_upload_key_mb,
                 "state_values": {
                     **common_pattern_state,
+                    "mb_min_k": 3,
                     "mb_db_choice_context": "All",
                     "mb_db_choice_assay": "All",
                     "mb_db_choice": "Cistrome Tranfac",
@@ -172,15 +197,17 @@ def render_tab3(tab_container, show_header=True):
                 ),
                 "highlight_keys": (
                     example_upload_key_mb,
+                    metadata_upload_key_mb,
                     "mb_input_mode_choice",
-                    "mb_infer_cohort_check",
-                    "mb_label_mode_choice",
+                    "mb_id_col_choice",
+                    "mb_grp_col_choice",
+                    "mb_lbl_col_choice",
                     "mb_clustering_method",
                     "mb_kmeans_k",
                     "mb_seed_s2",
                     "mb_min_k",
                     "mb_max_k",
-                    "mb_max_peaks",
+                    "mb_max_patterns",
                     "mb_db_choice_context",
                     "mb_db_choice_assay",
                     "mb_db_choice",
@@ -198,6 +225,7 @@ def render_tab3(tab_container, show_header=True):
             kwargs={
                 "description_key": "mb_example_id",
                 "upload_key": example_upload_key_mb,
+                "metadata_upload_key": metadata_upload_key_mb,
                 "state_values": {
                     **common_pattern_state,
                     "mb_db_choice_context": "All",
@@ -223,15 +251,17 @@ def render_tab3(tab_container, show_header=True):
                 ),
                 "highlight_keys": (
                     example_upload_key_mb,
+                    metadata_upload_key_mb,
                     "mb_input_mode_choice",
-                    "mb_infer_cohort_check",
-                    "mb_label_mode_choice",
+                    "mb_id_col_choice",
+                    "mb_grp_col_choice",
+                    "mb_lbl_col_choice",
                     "mb_clustering_method",
                     "mb_kmeans_k",
                     "mb_seed_s2",
                     "mb_min_k",
                     "mb_max_k",
-                    "mb_max_peaks",
+                    "mb_max_patterns",
                     "mb_db_choice_context",
                     "mb_db_choice_assay",
                     "mb_db_choice",
@@ -266,6 +296,7 @@ def render_tab3(tab_container, show_header=True):
                 "Upload Sample BED Files (hg38)",
                 type=["bed", "narrowPeak", "broadPeak"],
                 accept_multiple_files=True,
+                show_restored_file_names=False,
                 key=example_upload_key_mb,
                 help="Upload 2 or more sample BED files to construct the binary consensus matrix."
             )
@@ -273,12 +304,14 @@ def render_tab3(tab_container, show_header=True):
             uploaded_matrix_file = persistent_file_uploader(
                 "Upload Binary Matrix File",
                 type=["csv", "tsv", "txt", "gz"],
+                show_restored_file_names=False,
                 key=f"mb_binary_file_{st.session_state['mb_uploader_counter']}"
             )
         else:
             uploaded_pb_file = persistent_file_uploader(
                 "Upload Continuous Pseudobulk Matrix (TSV, CSV, or .GZ)",
                 type=["tsv", "csv", "txt", "gz"],
+                show_restored_file_names=False,
                 key=f"mb_cont_file_{st.session_state['mb_uploader_counter']}"
             )
 
@@ -433,7 +466,7 @@ def render_tab3(tab_container, show_header=True):
                         legend=dict(font=dict(size=9), maxheight=200)
                     )
 
-                    st.plotly_chart(fig_curve, use_container_width=True)
+                    st.plotly_chart(apply_black_plot_text(fig_curve), width="stretch")
 
                     # Cache temporary values for ingestion
                     st.session_state['mb_temp_pb_log2'] = log2_pb_df
@@ -442,24 +475,22 @@ def render_tab3(tab_container, show_header=True):
                 except Exception as ep:
                     st.error(f"Error reading pseudobulk file: {ep}")
 
-        annotation_col_mb, display_col_mb = st.columns(2, vertical_alignment="top")
-        with annotation_col_mb:
-            st.markdown("##### 📑 Optional: Sample Annotation & Metadata Table")
-            meta_file_mb = persistent_file_uploader(
-                "Upload Annotation Table (CSV/TSV with Sample ID, Cohort/Group, Display Label)",
-                type=["tsv", "csv", "txt"],
-                key=f"mb_meta_upload_{st.session_state['mb_uploader_counter']}",
-                help="Row identifiers or first column must match your sample column names."
-            )
-        with display_col_mb:
-            st.markdown("##### 🏷️ Sample Display & Annotation Options")
-            sample_display_host_mb = st.container()
+        with st.expander("Sample labels & metadata (optional)", key="mb_sample_options"):
+            annotation_col_mb, sample_display_host_mb = st.columns([1, 1.7], gap="small")
+            with annotation_col_mb:
+                meta_file_mb = persistent_file_uploader(
+                    "Sample metadata (CSV/TSV)",
+                    type=["tsv", "csv", "txt"],
+                    show_restored_file_names=False,
+                    key=metadata_upload_key_mb,
+                    help="Include a sample ID matching the matrix columns and optional cohort, display label, or other annotations. Build the matrix after uploading the file.",
+                )
 
-        col_b1, col_b2, _ = st.columns([1, 1, 3])
-        submit_build = col_b1.button(
+        action_row_mb = st.container(horizontal=True, gap="small")
+        submit_build = action_row_mb.button(
             "🔨 Ingest & Build Matrix", type="primary", key="mb_build_main_btn"
         ) or st.session_state.pop("mb_example_pending_build", False)
-        if col_b2.button("🗑️ Reset All Inputs", key="mb_reset_btn_main"):
+        if action_row_mb.button("🗑️ Reset All Inputs", key="mb_reset_btn_main"):
             st.session_state['mb_uploader_counter'] += 1
             for k in ['mb_consensus_df', 'mb_raw_meta_df', 'mb_custom_metadata', 'mb_cluster_df', 'mb_heatmap_fig',
                       'mb_display_matrix', 'mb_display_groups',
@@ -563,11 +594,9 @@ def render_tab3(tab_container, show_header=True):
             raw_meta = st.session_state.get('mb_raw_meta_df')
 
             if raw_meta is not None:
-                sample_display_host_mb.info(
-                    "💡 **Metadata file detected.** Configure column associations below:"
-                )
-                id_col = sample_display_host_mb.selectbox(
-                    "Sample ID Column (Matches Matrix Columns)",
+                col_m1, col_m2, col_m3 = sample_display_host_mb.columns(3, gap="small")
+                id_col = col_m1.selectbox(
+                    "Sample ID",
                     options=list(raw_meta.columns),
                     index=0,
                     key="mb_id_col_choice",
@@ -575,18 +604,25 @@ def render_tab3(tab_container, show_header=True):
                 )
 
                 remaining_cols = [c for c in raw_meta.columns if c != id_col]
-                col_m2, col_m3 = sample_display_host_mb.columns(2)
-                group_col = col_m2.selectbox("Cohort / Group (Top Bar)",
+                group_col = col_m2.selectbox("Cohort / group",
                                              options=["None (All Samples)"] + remaining_cols,
                                              index=1 if remaining_cols else 0, key="mb_grp_col_choice",
                                              help="Select the metadata field used for the heatmap's top annotation colors.")
-                label_col = col_m3.selectbox("Display Label (X-axis)",
+                label_col = col_m3.selectbox("Display label",
                                              options=["Sample ID (Keep Matrix ID)"] + remaining_cols, index=0,
                                              key="mb_lbl_col_choice",
                                              help="Select the metadata field used to label displayed sample columns.")
 
+                annotation_columns = sample_display_host_mb.multiselect(
+                    "Additional heatmap annotations",
+                    options=[column for column in remaining_cols if column != group_col],
+                    max_selections=6,
+                    key="mb_top_annotation_fields",
+                    help="Add one color strip per selected metadata column. These labels do not affect clustering.",
+                )
                 m_lookup = raw_meta.copy()
                 m_lookup[id_col] = m_lookup[id_col].astype(str).str.strip()
+                m_lookup = m_lookup.drop_duplicates(subset=id_col)
                 m_lookup.set_index(id_col, inplace=True)
 
                 parsed_meta_df = pd.DataFrame(index=m_lookup.index)
@@ -595,22 +631,23 @@ def render_tab3(tab_container, show_header=True):
                 parsed_meta_df['Display_Label'] = m_lookup[label_col].astype(
                     str) if label_col != "Sample ID (Keep Matrix ID)" else m_lookup.index.astype(str)
                 st.session_state['mb_custom_metadata'] = parsed_meta_df
+                st.session_state["mb_top_annotations"] = m_lookup[annotation_columns]
 
             else:
                 st.session_state['mb_custom_metadata'] = None
+                st.session_state["mb_top_annotations"] = None
                 render_sample_display_options(
                     key_prefix="mb",
                     container=sample_display_host_mb,
                     sample_names=mat_cols,
+                    compact=True,
                 )
 
             # Download Consensus Matrix
-            st.download_button(
-                "📥 Download Ingested Consensus Matrix (.CSV)",
-                consensus_df.to_csv().encode('utf-8'),
-                "PeakSig_Consensus_Matrix.csv",
-                "text/csv",
-                key="mb_dl_consensus_csv"
+            _render_pattern_download(
+                action_row_mb, "📥 Download Consensus Matrix (.CSV)", "PeakSig_Consensus_Matrix.csv",
+                "text/csv", "consensus", lambda: consensus_df.to_csv().encode("utf-8"),
+                token=id(consensus_df) if consensus_df.size > 2_000_000 else None,
             )
         else:
             pending_sample_names = [file.name for file in uploaded_multi_beds] or ["Sample_1"]
@@ -618,6 +655,7 @@ def render_tab3(tab_container, show_header=True):
                 key_prefix="mb",
                 container=sample_display_host_mb,
                 sample_names=pending_sample_names,
+                compact=True,
             )
 
         render_example_banner("mb_example_id")
@@ -629,7 +667,6 @@ def render_tab3(tab_container, show_header=True):
             consensus_df = st.session_state['mb_consensus_df']
             n_samples = consensus_df.shape[1]
 
-            st.divider()
             st.subheader("🔬 Step 2: Prototype Assignment & Binary Landscape Heatmap")
 
             available_methods = ["K-Means (Default)", "Dynamic Tree Cut (DTC)"]
@@ -663,8 +700,8 @@ def render_tab3(tab_container, show_header=True):
                 if dtc_criterion == "Tree Height (distance)":
                     dtc_cut = col_c3.slider(
                         "Cut Height",
-                        min_value=0.10, max_value=0.90, value=0.52, step=0.01,
-                        key="mb_dtc_cut_slider_v4",
+                        min_value=0.10, max_value=0.90, value=PATTERN_DEFAULT_CUT_HEIGHT, step=0.01,
+                        key="mb_dtc_cut_slider_v5",
                         help="Lower cut heights generally produce more and smaller prototypes.",
                     )
                     dtc_target_k = None
@@ -684,13 +721,16 @@ def render_tab3(tab_container, show_header=True):
                 )
 
                 col_sub1, col_sub2, col_sub3, col_sub4 = st.columns([1.5, 1.1, 1.0, 1.4])
-                deep_split = col_sub1.slider("DeepSplit Sensitivity", 0, 4, 2, 1, key="mb_dtc_deepsplit", help="Higher values favor finer subdivision of large prototype groups.")
+                deep_split = col_sub1.slider(
+                    "DeepSplit Sensitivity", 0, 4, PATTERN_DEFAULT_DEEP_SPLIT, 1,
+                    key="mb_dtc_deepsplit_v2", help="Higher values favor finer subdivision of large prototype groups.",
+                )
                 min_cluster_size = col_sub2.number_input("Min Prototype Size", 10, 2000, 150, 25, key="mb_dtc_minsize_v4", help="Prototype groups smaller than this threshold are pruned or reassigned.")
                 random_seed = col_sub3.number_input(
-                    "Analysis / downsampling seed",
+                    "Analysis seed",
                     value=42,
                     key="mb_seed_s2",
-                    help="Use the same seed to reproduce peak downsampling and stochastic clustering.",
+                    help="Use the same seed to reproduce clustering.",
                 )
 
                 with col_sub4:
@@ -718,48 +758,37 @@ def render_tab3(tab_container, show_header=True):
                         help="Set the number of prototypes created by K-means.",
                     )
                     min_cluster_size = 1
-                elif selected_method == "HDBSCAN":
-                    if not HAS_HDBSCAN:
-                        col_c2.error("❌ 'hdbscan' is not installed (`pip install hdbscan`).")
-                    col_h1, col_h2 = col_c2.columns(2)
-                    min_pts = col_h1.number_input("HDBSCAN minPts", 10, 500, 30, step=5, key="mb_hdb_pts", help="Set the minimum prototype size considered by HDBSCAN.")
-                    min_samples = col_h2.number_input("min_samples", 2, 50, 5, step=1, key="mb_hdb_minsamp", help="Increase this value to require denser HDBSCAN groups.")
-                    min_cluster_size = 1
-                elif selected_method == "UMAP + Density Clustering":
-                    col_u1, col_u2 = col_c2.columns(2)
-                    umap_k = col_u1.number_input("Clusters (k)", 2, 25, 6, key="mb_umap_k", help="Set the number of clusters formed in the UMAP embedding.")
-                    min_cluster_size = col_u2.number_input("Min Cluster Size", 10, 1000, 50, key="mb_umap_min", help="Set the smallest cluster retained from the UMAP workflow.")
-                else:
-                    pc_choice = col_c2.selectbox("Assign Prototypes Along", ["PC1 Quartiles", "PC2 Quartiles"], key="mb_pca_split", help="Choose which principal component defines the prototype quartiles.")
-                    min_cluster_size = 1
-
                 random_seed = col_c3.number_input(
-                    "Analysis / downsampling seed",
+                    "Analysis seed",
                     value=42,
                     key="mb_seed_s2",
-                    help="Use the same seed to reproduce peak downsampling and stochastic clustering.",
+                    help="Use the same seed to reproduce clustering.",
                 )
 
             col_f1, col_f2, col_f3 = st.columns(3)
             min_over_k = col_f1.number_input("Min Active Samples per Peak", 1, n_samples, min(2, n_samples), step=1, key="mb_min_k", help="Exclude peaks active in fewer than this many samples before clustering.")
             max_over_k = col_f2.number_input("Max Active Samples per Peak", 1, n_samples, n_samples, step=1, key="mb_max_k", help="Exclude peaks active in more than this many samples before clustering.")
-            min_display_loci = max(1, min(1000, len(consensus_df)))
-            maximum_peak_limit = 25000 if selected_method == "Dynamic Tree Cut (DTC)" else 100000
-            if int(st.session_state.get("mb_max_peaks", 15000)) > maximum_peak_limit:
-                st.session_state["mb_max_peaks"] = maximum_peak_limit
-            max_peaks_sample = col_f3.number_input(
-                "Maximum peaks to analyze",
-                min_value=min_display_loci,
-                max_value=maximum_peak_limit,
-                value=max(min_display_loci, min(15000, maximum_peak_limit, len(consensus_df))),
+            max_patterns = col_f3.number_input(
+                "Maximum patterns to analyze",
+                min_value=1,
+                max_value=25_000,
+                value=PATTERN_DEFAULT_MAX_PATTERNS,
                 step=1000,
-                key="mb_max_peaks",
-                help=(
-                    "After applying the minimum and maximum active-sample filters, analyze up to "
-                    f"{maximum_peak_limit:,} peaks with the selected clustering method. Larger "
-                    "filtered sets are reproducibly downsampled using the analysis seed."
-                ),
+                key="mb_max_patterns",
+                help="Fit on this many of the most frequent distinct binary patterns. All eligible peaks remain in the output.",
             )
+            with st.expander("Assignment confidence"):
+                confidence_col, margin_col = st.columns(2)
+                min_similarity = confidence_col.slider(
+                    "Minimum Jaccard similarity", 0.0, 1.0, 0.50, 0.01,
+                    key="mb_pattern_min_similarity",
+                    help="An out-of-fit pattern below this similarity to its best fitted match is unassigned.",
+                )
+                similarity_margin = margin_col.slider(
+                    "Minimum lead over the next prototype", 0.0, 1.0, 0.05, 0.01,
+                    key="mb_pattern_similarity_margin",
+                    help="Leave a pattern unassigned if a different prototype is within this Jaccard margin of the best match.",
+                )
 
             run_cluster_mb = st.button(
                 "🚀 Assign Prototypes & Generate Heatmap",
@@ -767,149 +796,68 @@ def render_tab3(tab_container, show_header=True):
                 key="mb_run_cluster_btn",
             ) or st.session_state.pop("mb_example_pending_cluster", False)
             if run_cluster_mb:
-                with st.spinner("Assigning binary prototypes and organizing matrix..."):
+                with st.spinner("Assigning binary prototypes and organizing matrix..."), UsageRun("multi_sample"):
                     if min_over_k > max_over_k:
                         st.error("🚨 'Min Active Samples per Peak' cannot be greater than 'Max Active Samples per Peak'.")
                         st.stop()
 
-                    mat_active, filtered_peak_count = _filter_and_downsample_pattern_peaks(
-                        consensus_df,
-                        min_active=int(min_over_k),
-                        max_active=int(max_over_k),
-                        maximum_peaks=int(max_peaks_sample),
-                        seed=int(random_seed),
-                    )
-
-                    if mat_active.empty:
-                        st.warning("⚠️ No peaks matched the specified Min/Max Active Samples criteria.")
+                    is_dtc = selected_method == "Dynamic Tree Cut (DTC)"
+                    criterion, cut = "distance", PATTERN_DEFAULT_CUT_HEIGHT
+                    if is_dtc:
+                        if dtc_criterion == "Target Count (maxclust)":
+                            criterion, cut = "maxclust", int(dtc_target_k)
+                        elif dtc_criterion == "Local Jump (inconsistent)":
+                            criterion, cut = "inconsistent", float(dtc_cut)
+                        else:
+                            cut = float(dtc_cut)
+                    try:
+                        pattern_result = cluster_patterns(
+                            consensus_df,
+                            min_active=int(min_over_k), max_active=int(max_over_k),
+                            max_patterns=int(max_patterns), method="dtc" if is_dtc else "kmeans",
+                            k=int(k_val) if not is_dtc else 3, seed=int(random_seed),
+                            linkage_method=dtc_linkage if is_dtc else "ward", criterion=criterion, cut=cut,
+                            deep_split=int(deep_split) if is_dtc else 0,
+                            min_size=int(min_cluster_size),
+                            reassign_pruned=bool(reassign_small) if is_dtc else False,
+                            minimum=float(min_similarity), margin=float(similarity_margin),
+                        )
+                    except InputValidationError as exc:
+                        st.warning(str(exc))
                         st.stop()
 
-                    if filtered_peak_count > len(mat_active):
-                        st.info(
-                            f"{filtered_peak_count:,} peaks passed the active-sample filters; "
-                            f"{len(mat_active):,} were selected reproducibly with seed {int(random_seed)}."
-                        )
-
-                    active_cols = list(mat_active.columns)
-
-                    latent_space = None
-                    if selected_method != "K-Means (Default)":
-                        n_pcs_dim = min(20, mat_active.shape[1] - 1, mat_active.shape[0] - 1)
-                        pca_latent = PCA(n_components=n_pcs_dim, random_state=int(random_seed))
-                        latent_space = pca_latent.fit_transform(mat_active.values.astype(float))
-
-                    if selected_method == "K-Means (Default)":
-                        raw_labels = _fit_binary_pattern_kmeans(
-                            mat_active,
-                            clusters=int(k_val),
-                            seed=int(random_seed),
-                        )
-
-                    elif selected_method == "Dynamic Tree Cut (DTC)":
-                        hc = linkage(latent_space, method=dtc_linkage)
-                        max_d = hc[:, 2].max()
-
-                        if dtc_criterion == "Tree Height (distance)":
-                            raw_labels = fcluster(hc, t=dtc_cut * max_d, criterion='distance')
-                        elif dtc_criterion == "Target Count (maxclust)":
-                            raw_labels = fcluster(hc, t=int(dtc_target_k), criterion='maxclust')
-                        else:
-                            raw_labels = fcluster(hc, t=float(dtc_cut), criterion='inconsistent')
-
-                        if deep_split > 0:
-                            current_clusters = pd.Series(raw_labels).value_counts()
-                            threshold_size = len(latent_space) * max(0.12, (0.35 - (deep_split * 0.05)))
-                            candidates = current_clusters[current_clusters > threshold_size].index.tolist()
-
-                            next_new_lbl = raw_labels.max() + 1
-                            refined_labels = raw_labels.copy()
-
-                            for c_cand in candidates:
-                                sub_idx = np.where(raw_labels == c_cand)[0]
-                                if len(sub_idx) >= (min_cluster_size * 2):
-                                    sub_scores = latent_space[sub_idx]
-                                    k_sub = min(4, max(2, int(deep_split)))
-                                    km_sub = KMeans(n_clusters=k_sub, random_state=int(random_seed), n_init=10)
-                                    sub_preds = km_sub.fit_predict(sub_scores)
-
-                                    counts_sub = pd.Series(sub_preds).value_counts()
-                                    valid_subs = counts_sub[counts_sub >= min_cluster_size].index.tolist()
-                                    if len(valid_subs) >= 2:
-                                        for s_i, valid_s in enumerate(valid_subs):
-                                            mask = sub_idx[sub_preds == valid_s]
-                                            if s_i == 0:
-                                                refined_labels[mask] = c_cand
-                                            else:
-                                                refined_labels[mask] = next_new_lbl
-                                                next_new_lbl += 1
-
-                            raw_labels = refined_labels
-
-                    elif selected_method == "HDBSCAN":
-                        if not HAS_HDBSCAN:
-                            st.error("Please install hdbscan (`pip install hdbscan`).")
-                            st.stop()
-                        import umap
-                        n_neighbors = min(30, len(mat_active) - 1)
-                        reducer = umap.UMAP(n_neighbors=n_neighbors, min_dist=0.05, n_components=2, metric='cosine',
-                                            random_state=int(random_seed))
-                        umap_space = reducer.fit_transform(latent_space)
-                        hdb_model = hdbscan.HDBSCAN(min_cluster_size=int(min_pts), min_samples=int(min_samples),
-                                                    cluster_selection_method='leaf', cluster_selection_epsilon=0.15)
-                        hdb_res = hdb_model.fit_predict(umap_space)
-                        raw_labels = np.array([lbl + 1 if lbl >= 0 else 0 for lbl in hdb_res])
-
-                    elif selected_method == "UMAP + Density Clustering":
-                        import umap
-                        n_neighbors = min(30, len(mat_active) - 1)
-                        reducer = umap.UMAP(n_neighbors=n_neighbors, min_dist=0.1, n_components=2,
-                                            random_state=int(random_seed))
-                        embedding = reducer.fit_transform(latent_space)
-                        km = KMeans(n_clusters=int(umap_k), random_state=int(random_seed), n_init=20)
-                        raw_labels = km.fit_predict(embedding) + 1
-
-                    else:
-                        comp_vals = latent_space[:, 0 if pc_choice == "PC1 Quartiles" else 1]
-                        q1, q2, q3 = np.quantile(comp_vals, [0.25, 0.50, 0.75])
-                        raw_labels = np.digitize(comp_vals, bins=[q1, q2, q3]) + 1
-
-                    label_counts = pd.Series(raw_labels).value_counts()
-                    valid_clusters = [c for c in label_counts[label_counts >= min_cluster_size].index if c != 0]
-
-                    if len(valid_clusters) < 2 and len(label_counts) >= 2:
-                        valid_clusters = [c for c in label_counts.head(2).index if c != 0]
-
-                    valid_clusters.sort(key=lambda x: label_counts[x], reverse=True)
-
-                    if selected_method == "Dynamic Tree Cut (DTC)" and reassign_small and len(valid_clusters) > 1:
-                        centroids = {c: latent_space[raw_labels == c].mean(axis=0) for c in valid_clusters}
-                        centroid_matrix = np.array([centroids[c] for c in valid_clusters])
-                        cluster_remap = {orig: new_id + 1 for new_id, orig in enumerate(valid_clusters)}
-
-                        final_labels = []
-                        for idx, lbl in enumerate(raw_labels):
-                            if lbl in cluster_remap:
-                                final_labels.append(cluster_remap[lbl])
-                            else:
-                                dists = np.linalg.norm(centroid_matrix - latent_space[idx], axis=1)
-                                final_labels.append(int(np.argmin(dists)) + 1)
-                        cluster_labels = np.array(final_labels)
-                    else:
-                        cluster_remap = {orig: new_id + 1 for new_id, orig in enumerate(valid_clusters)}
-                        cluster_labels = np.array([cluster_remap.get(lbl, 0) for lbl in raw_labels])
-
-                    sort_order = np.argsort(np.where(cluster_labels == 0, 999999, cluster_labels))
-                    ordered_clusters = cluster_labels[sort_order]
-                    ordered_peaks = mat_active.index[sort_order]
+                    peak_table = pattern_result.peak_table(consensus_df.index)
+                    cluster_labels = peak_table["cluster"].to_numpy()
+                    sort_order = np.lexsort((
+                        peak_table["pattern_id"].to_numpy(),
+                        -peak_table["pattern_occurrences"].to_numpy(),
+                        np.where(cluster_labels == 0, np.inf, cluster_labels),
+                    ))
+                    peak_table = peak_table.iloc[sort_order].reset_index(drop=True)
+                    ordered_clusters = peak_table["cluster"].to_numpy()
+                    ordered_peaks = peak_table["peak_id"].to_numpy()
                     unique_clusters = np.unique(ordered_clusters)
                     n_clust = len(unique_clusters)
 
-                    col_dists = pdist(mat_active.loc[ordered_peaks].values.T, metric='jaccard')
-                    col_links = linkage(np.nan_to_num(col_dists), method='average')
-                    col_order = dendrogram(col_links, no_plot=True)['leaves']
-                    ordered_samples = [active_cols[i] for i in col_order]
-
-                    ordered_bin = mat_active.loc[ordered_peaks, ordered_samples]
+                    if 1 < n_samples <= 512:
+                        col_dists = pdist(
+                            pattern_result.binary(pattern_result.fit_ids).T,
+                            metric="jaccard", w=pattern_result.occurrences[pattern_result.fit_ids],
+                        )
+                        col_links = linkage(np.nan_to_num(col_dists), method="average")
+                        col_order = dendrogram(col_links, no_plot=True)["leaves"]
+                    else:
+                        col_order = list(range(n_samples))
+                    ordered_samples = list(consensus_df.columns[col_order])
+                    ordered_bin = consensus_df.iloc[pattern_result.peak_positions[sort_order], col_order]
+                    profiles = pattern_result.prototype_profiles().iloc[:, col_order]
+                    profiles.columns = ordered_samples
+                    pattern_counts = pattern_result.pattern_table()
+                    st.info(
+                        f"{len(ordered_peaks):,} eligible peaks had {len(pattern_counts):,} distinct binary patterns; "
+                        f"{len(pattern_result.fit_ids):,} patterns were used to fit prototypes. "
+                        f"{np.count_nonzero(ordered_clusters == 0):,} peaks are unassigned."
+                    )
 
                     set1_cmap = plt.get_cmap('Set1')
                     set1_colors = [matplotlib.colors.to_hex(set1_cmap(i)) for i in range(9)]
@@ -997,27 +945,41 @@ def render_tab3(tab_container, show_header=True):
                     for i, g_val in enumerate(unique_groups):
                         group_color_map.extend([[i / n_groups, group_hex[i]], [(i + 1) / n_groups, group_hex[i]]])
 
-                    # Include the genomic coordinate in every heatmap hover record.
-                    grid_customdata = np.empty((len(ordered_clusters), n_cols, 4), dtype=object)
-                    for r_idx in range(len(ordered_clusters)):
-                        p_num = ordered_clusters[r_idx]
-                        p_label = f"Prototype {p_num}" if p_num != 0 else "Unassigned (0)"
-                        for c_idx in range(n_cols):
-                            grid_customdata[r_idx, c_idx] = (
-                                display_col_names[c_idx], sample_groups[c_idx], p_label,
-                                str(ordered_peaks[r_idx]),
-                            )
+                    force_static = len(ordered_peaks) > PATTERN_TILESIG_ROW_LIMIT
+                    make_hover = not force_static and ordered_bin.size <= STATIC_HEATMAP_CELL_THRESHOLD
+                    grid_customdata = None
+                    if make_hover:
+                        grid_customdata = np.empty((len(ordered_clusters), n_cols, 4), dtype=object)
+                        grid_customdata[:, :, 0] = display_col_names
+                        grid_customdata[:, :, 1] = sample_groups
+                        grid_customdata[:, :, 2] = np.asarray([
+                            f"Prototype {group}" if group else "Unassigned (0)"
+                            for group in ordered_clusters
+                        ], dtype=object)[:, None]
+                        grid_customdata[:, :, 3] = ordered_peaks.astype(str)[:, None]
+
+                    extra_annotations = st.session_state.get("mb_top_annotations")
+                    annotation_tracks = [] if extra_annotations is None else list(
+                        extra_annotations.reindex(ordered_samples).items()
+                    )
+                    profile_row = 2 + len(annotation_tracks)
+                    matrix_row = profile_row + 1
+                    profile_rows = min(12, len(profiles))
+                    profile_plot = profiles.head(profile_rows)
+                    profile_height = max(36, 16 * profile_rows)
+                    main_strip_axis, main_matrix_axis = 2 * matrix_row - 1, 2 * matrix_row
+                    profile_axis = 2 * profile_row
 
                     fig_bin = make_subplots(
-                        rows=2, cols=2,
-                        row_heights=[0.035, 0.965],
+                        rows=matrix_row, cols=2,
+                        row_heights=[15] * (1 + len(annotation_tracks)) + [profile_height, 520],
                         column_widths=[0.04, 0.96],
                         shared_xaxes=True,
                         # Keep the left prototype strip synchronized with the
                         # main heatmap during interactive box/lasso zooming.
                         shared_yaxes="rows",
                         horizontal_spacing=0.015,
-                        vertical_spacing=0.012
+                        vertical_spacing=0.009
                     )
 
                     fig_bin.add_trace(go.Heatmap(
@@ -1025,27 +987,87 @@ def render_tab3(tab_container, show_header=True):
                         x=x_coords,
                         y=["Group"],
                         colorscale=group_color_map,
+                        zmin=-0.5,
+                        zmax=n_groups - 0.5,
                         showscale=False,
                         customdata=np.array([[display_col_names[j], sample_groups[j]] for j in range(n_cols)]).reshape(1, n_cols, 2),
                         hovertemplate="<b>Sample:</b> %{customdata[0]}<br><b>Group:</b> %{customdata[1]}<extra></extra>"
                     ), row=1, col=2)
+
+                    for row, (field, values) in enumerate(annotation_tracks, start=2):
+                        labels = values.astype("string").fillna("Unannotated").replace("", "Unannotated").tolist()
+                        categories = sorted(set(labels), key=str.casefold)
+                        colors = top_annotation_colors(len(categories) + row)[row:]
+                        lookup = {name: idx for idx, name in enumerate(categories)}
+                        scale = [
+                            [position, color]
+                            for idx, color in enumerate(colors)
+                            for position in (idx / len(colors), (idx + 1) / len(colors))
+                        ]
+                        fig_bin.add_trace(go.Heatmap(
+                            z=[[lookup[name] for name in labels]], x=x_coords, y=[str(field)],
+                            colorscale=scale, zmin=-0.5, zmax=len(colors) - 0.5, showscale=False,
+                            text=[labels], hovertemplate=f"{field}: %{{text}}<extra></extra>",
+                        ), row=row, col=2)
+                        for label, color in zip(categories, colors):
+                            fig_bin.add_trace(go.Scatter(
+                                x=[None], y=[None], mode="markers",
+                                name=str(label), legendgroup=f"sample-metadata-{row}",
+                                legendgrouptitle_text=str(field),
+                                marker=dict(symbol="square", size=PATTERN_HEATMAP_LEGEND_MARKER_SIZE, color=color),
+                                showlegend=True,
+                            ))
+
+                    profile_labels = [f"P{group}" for group in profile_plot.index]
+                    summary_scale = [[0, "#EAECEF"], [0.5, "#80AFCA"], [1, "#1B365D"]]
+                    fig_bin.add_trace(go.Heatmap(
+                        z=profile_plot.to_numpy(), x=x_coords, y=list(range(profile_rows)),
+                        colorscale=summary_scale, zmin=0, zmax=1, showscale=False,
+                        xgap=1 if n_cols <= 64 else 0, ygap=1,
+                        text=np.repeat(np.asarray(profile_labels)[:, None], n_cols, axis=1),
+                        hovertemplate="<b>%{text}</b><br>Member peaks present: %{z:.1%}<extra></extra>",
+                    ), row=profile_row, col=2)
+                    for pos, short_label in enumerate(profile_labels):
+                        fig_bin.add_annotation(
+                            xref=f"x{profile_axis} domain", yref=f"y{profile_axis}",
+                            x=0, xanchor="right", xshift=-6, y=pos, yanchor="middle",
+                            text=f"<b>{short_label}</b>", showarrow=False,
+                            font=dict(size=11, color="#111111"),
+                        )
+                    for annotation_row in range(1, profile_row + 1):
+                        annotation_axis = 2 * annotation_row
+                        fig_bin.add_shape(
+                            type="rect", xref=f"x{annotation_axis} domain", yref=f"y{annotation_axis} domain",
+                            x0=0, x1=1, y0=0, y1=1, line=dict(color="#AAB6C3", width=1),
+                        )
+                    for level, color in zip(("0%", "50%", "100%"), ("#EAECEF", "#80AFCA", "#1B365D")):
+                        fig_bin.add_trace(go.Scatter(
+                            x=[None], y=[None], mode="markers", name=level,
+                            marker=dict(symbol="square", size=PATTERN_HEATMAP_LEGEND_MARKER_SIZE, color=color),
+                            legendgroup="prototype-profile", legendgrouptitle_text="Prototype profile (% peaks present)",
+                            showlegend=True,
+                        ))
 
                     fig_bin.add_trace(go.Heatmap(
                         z=row_cluster_indices.reshape(-1, 1),
                         x=["Cluster"],
                         y=list(range(len(ordered_clusters))),
                         colorscale=cluster_color_map,
+                        zmin=-0.5,
+                        zmax=n_clust - 0.5,
                         showscale=False,
                         hoverinfo="text",
-                        text=[f"Prototype {c}" if c != 0 else "Unassigned (0)" for c in ordered_clusters],
+                        text=[f"Prototype {c}" if c != 0 else "Unassigned (0)" for c in ordered_clusters] if make_hover else None,
                         hovertemplate="<b>%{text}</b><extra></extra>"
-                    ), row=2, col=1)
+                    ), row=matrix_row, col=1)
 
                     fig_bin.add_trace(go.Heatmap(
                         z=ordered_bin.values,
                         x=x_coords,
                         y=list(range(len(ordered_clusters))),
                         colorscale=[[0.0, '#EAECEF'], [0.5, '#EAECEF'], [0.5, '#1B365D'], [1.0, '#1B365D']],
+                        zmin=0,
+                        zmax=1,
                         showscale=False,
                         customdata=grid_customdata,
                         hovertemplate=(
@@ -1056,12 +1078,12 @@ def render_tab3(tab_container, show_header=True):
                             "<b>Peak Rank:</b> %{y}<br>"
                             "<b>Overlap state:</b> %{z}<extra></extra>"
                         )
-                    ), row=2, col=2)
+                    ), row=matrix_row, col=2)
 
                     add_row_group_gaps(
                         fig_bin,
                         ordered_clusters,
-                        axis_pairs=((3, 3), (4, 4)),
+                        axis_pairs=((main_strip_axis, main_strip_axis), (main_matrix_axis, main_matrix_axis)),
                     )
 
                     # --- ADD PROTOTYPE NUMBERS TO COLOR BAR STRIP ---
@@ -1077,7 +1099,7 @@ def render_tab3(tab_container, show_header=True):
 
                     for item in cluster_centers:
                         fig_bin.add_annotation(
-                            xref="x3", yref="y3",
+                            xref=f"x{main_strip_axis}", yref=f"y{main_strip_axis}",
                             x="Cluster", y=item['center'],
                             text=f"<b>{item['text']}</b>",
                             showarrow=False,
@@ -1089,24 +1111,43 @@ def render_tab3(tab_container, show_header=True):
                     for i, g_val in enumerate(unique_groups):
                         fig_bin.add_trace(go.Scatter(
                             x=[None], y=[None], mode='markers',
-                            marker=dict(size=10, symbol='square', color=group_hex[i]),
+                            marker=dict(
+                                size=PATTERN_HEATMAP_LEGEND_MARKER_SIZE,
+                                symbol='square',
+                                color=group_hex[i],
+                            ),
                             name=g_val, legendgroup="Group",
                             legendgrouptitle_text="Group",
-                            legendgrouptitle_font=dict(color="#111111", size=11),
+                            legendgrouptitle_font=dict(
+                                color="#111111",
+                                size=PATTERN_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                            ),
                             showlegend=True
                         ))
 
                     fig_bin.add_trace(go.Scatter(
                         x=[None], y=[None], mode='markers',
-                        marker=dict(size=10, symbol='square', color='#1B365D'),
+                        marker=dict(
+                            size=PATTERN_HEATMAP_LEGEND_MARKER_SIZE,
+                            symbol='square',
+                            color='#1B365D',
+                        ),
                         name="1 (yes)", legendgroup="Overlap state",
                         legendgrouptitle_text="Overlap state",
-                        legendgrouptitle_font=dict(color="#111111", size=11),
+                        legendgrouptitle_font=dict(
+                            color="#111111",
+                            size=PATTERN_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                        ),
                         showlegend=True
                     ))
                     fig_bin.add_trace(go.Scatter(
                         x=[None], y=[None], mode='markers',
-                        marker=dict(size=10, symbol='square', color='#EAECEF', line=dict(color='#CBD5E1', width=1)),
+                        marker=dict(
+                            size=PATTERN_HEATMAP_LEGEND_MARKER_SIZE,
+                            symbol='square',
+                            color='#EAECEF',
+                            line=dict(color='#CBD5E1', width=1),
+                        ),
                         name="0 (no)", legendgroup="Overlap state",
                         showlegend=True
                     ))
@@ -1115,132 +1156,131 @@ def render_tab3(tab_container, show_header=True):
                         label_name = f"Prototype {c_val}" if c_val != 0 else "Unassigned (0)"
                         fig_bin.add_trace(go.Scatter(
                             x=[None], y=[None], mode='markers',
-                            marker=dict(size=10, symbol='square', color=cluster_hex_map[c_val]),
+                            marker=dict(
+                                size=PATTERN_HEATMAP_LEGEND_MARKER_SIZE,
+                                symbol='square',
+                                color=cluster_hex_map[c_val],
+                            ),
                             name=label_name, legendgroup="Clusters",
                             legendgrouptitle_text="Prototypes" if c_val == unique_clusters[0] else None,
-                            legendgrouptitle_font=dict(color="#111111", size=11) if c_val == unique_clusters[
+                            legendgrouptitle_font=dict(
+                                color="#111111",
+                                size=PATTERN_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                            ) if c_val == unique_clusters[
                                 0] else None,
                             showlegend=True
                         ))
 
-                    # --- METHOD LABEL RESOLUTION ---
-                    if selected_method == "K-Means (Default)":
-                        method_info = f"K-Means (k={k_val})"
-                    elif selected_method == "Dynamic Tree Cut (DTC)":
-                        cut_str = f"Cut={dtc_cut:.2f}" if dtc_cut is not None else f"TargetK={dtc_target_k}"
-                        method_info = f"DTC ({cut_str}, DeepSplit={deep_split}, MinSize={min_cluster_size})"
-                    elif selected_method == "HDBSCAN":
-                        method_info = f"HDBSCAN (minPts={min_pts})"
-                    elif selected_method == "UMAP + Density Clustering":
-                        method_info = f"UMAP + K-Means (k={umap_k})"
+                    if is_dtc:
+                        method_info = f"DTC ({criterion}, {cut:g}; DeepSplit={deep_split})"
                     else:
-                        method_info = f"PCA ({pc_choice})"
+                        method_info = f"K-Means ({np.count_nonzero(unique_clusters)} prototypes)"
 
                     # --- LAYOUT CONFIGURATION ---
+                    fig_bin.update_xaxes(showticklabels=False, showgrid=False, zeroline=False)
+                    fig_bin.update_yaxes(showticklabels=False, showgrid=False, zeroline=False, autorange="reversed")
+                    fig_bin.update_xaxes(
+                        side="bottom", tickangle=-45, tickmode="array", tickvals=x_coords,
+                        ticktext=truncated_x_ticks, showticklabels=n_cols <= 25,
+                        tickfont=dict(color="#222222", size=PATTERN_HEATMAP_COLUMN_FONT_SIZE),
+                        row=matrix_row, col=2,
+                    )
                     fig_bin.update_layout(
                         title=dict(
-                            text=f"Discrete Binary Presence — {method_info} ({len(ordered_bin):,} Peaks)",
-                            font=dict(color="#111111", size=14)
+                            text=f"Binary overlap patterns — {method_info} ({len(ordered_bin):,} peaks)",
+                            font=dict(
+                                color="#111111",
+                                size=PATTERN_HEATMAP_TITLE_FONT_SIZE,
+                            )
                         ),
-                        xaxis1=dict(showticklabels=False, showgrid=False, zeroline=False),
-                        xaxis2=dict(showticklabels=False, showgrid=False, zeroline=False),
-                        xaxis3=dict(showticklabels=False, fixedrange=True),
-                        xaxis4=dict(
-                            side='bottom',
-                            tickangle=-45,
-                            tickmode='array',
-                            tickvals=x_coords,
-                            ticktext=truncated_x_ticks,
-                            showticklabels=n_cols <= 25,
-                            tickfont=dict(color="#222222", size=10)
-                        ),
-                        yaxis1=dict(showticklabels=False, showgrid=False, zeroline=False),
-                        yaxis2=dict(showticklabels=False, showgrid=False, zeroline=False),
-                        yaxis3=dict(showticklabels=False, showgrid=False, zeroline=False, autorange='reversed'),
-                        yaxis4=dict(showticklabels=False, showgrid=False, zeroline=False, autorange='reversed',
-                                    title=None),
-                        height=640,
+                        height=660 + profile_height + 15 * len(annotation_tracks),
                         margin=dict(l=40, t=50, b=120, r=220),
                         template="plotly_white",
                         paper_bgcolor='white',
                         plot_bgcolor='white',
                         legend=dict(
                             y=1.0, x=1.02, yanchor="top", xanchor="left",
-                            font=dict(size=10, color="#222222"),
+                            font=dict(
+                                size=PATTERN_HEATMAP_LEGEND_FONT_SIZE,
+                                color="#222222",
+                            ),
                             bgcolor="rgba(255, 255, 255, 0.95)",
                             bordercolor="#E0E0E0", borderwidth=1
                         )
                     )
-                    st.session_state['mb_cluster_df'] = pd.DataFrame(
-                        {'peak_id': ordered_peaks, 'cluster': ordered_clusters})
-                    # Preserve the exact subset and row/column order shown in the
-                    # clustered heatmap for downstream focused validation.
-                    st.session_state['mb_display_matrix'] = ordered_bin.copy()
+                    st.session_state['mb_cluster_df'] = peak_table
+                    st.session_state["mb_pattern_result"] = pattern_result
+                    st.session_state["mb_prototype_profiles"] = profiles
+                    # Preserve all eligible rows in the displayed order for focused validation.
+                    st.session_state['mb_display_matrix'] = ordered_bin
                     st.session_state['mb_display_groups'] = list(sample_groups)
                     st.session_state['mb_heatmap_fig'] = fig_bin
+                    st.session_state["mb_pattern_plot_revision"] = st.session_state.get("mb_pattern_plot_revision", 0) + 1
                     st.session_state['mb_step2_done'] = True
+                    st.session_state["mb_step3_done"] = False
+                    st.session_state["mb_enrich_res"] = None
+                    for old_key in list(st.session_state):
+                        if old_key.startswith(("mb_focused_", "mb_pattern_download_")) and old_key not in {
+                            "mb_focused_preferred_factors", "mb_focused_example_pending_build",
+                        }:
+                            st.session_state.pop(old_key, None)
 
             if st.session_state.get('mb_step2_done') and st.session_state.get('mb_heatmap_fig') is not None:
+                proto_df = st.session_state['mb_cluster_df']
+                if st.session_state.get("mb_prototype_profiles") is not None:
+                    st.caption(
+                        "The top mini heatmap shows the fraction of peaks present in each sample, "
+                        "for up to 12 prototypes. Optional sample metadata strips appear above it."
+                    )
                 render_adaptive_heatmap(
                     st.session_state['mb_heatmap_fig'],
                     key="mb_primary_heatmap",
+                    threshold=0 if len(proto_df) > PATTERN_TILESIG_ROW_LIMIT else STATIC_HEATMAP_CELL_THRESHOLD,
+                    prefer_tilesig=True,
+                    cache_token=st.session_state.get("mb_pattern_plot_revision"),
                 )
 
-                # --- STEP 2 DOWNLOADS: FIGURE SVG & TABLES ---
-                proto_df = st.session_state['mb_cluster_df']
-                render_plotly_figure_downloads(
-                    st.session_state['mb_heatmap_fig'],
-                    file_stem="PeakSig_Binary_Landscape",
-                    key_prefix="mb_binary_landscape",
-                    width=1400,
-                    height=750,
+                # Create large exports only when requested.
+                figure_download, peak_download, bed_download, consensus_download, pattern_download = st.columns(5)
+                figure = st.session_state["mb_heatmap_fig"]
+                revision = st.session_state.get("mb_pattern_plot_revision")
+                lazy_token = revision if len(proto_df) > 20_000 else None
+                if len(proto_df) > PATTERN_TILESIG_ROW_LIMIT or heatmap_cell_count(figure) > STATIC_HEATMAP_CELL_THRESHOLD:
+                    raster = st.session_state.get("_peaksig_static_heatmap::mb_primary_heatmap")
+                    if raster is not None:
+                        figure_download.download_button(
+                            "Download static heatmap (.PNG)", raster["png"], "PeakSig_Binary_Landscape.png",
+                            mime="image/png", key="_peaksig_transient_widget::mb_raster_landscape",
+                            on_click="ignore",
+                        )
+                else:
+                    render_plotly_figure_downloads(
+                        figure, file_stem="PeakSig_Binary_Landscape", key_prefix="mb_binary_landscape",
+                        width=1400, height=750, container=figure_download,
+                    )
+
+                _render_pattern_download(
+                    peak_download, "📋 Download Peak Assignments (.CSV)", "PeakSig_Peak_Assignments.csv",
+                    "text/csv", "assignments", lambda: proto_df.to_csv(index=False).encode("utf-8"), token=lazy_token,
                 )
-                col_dl_s2_2, col_dl_s2_3, col_dl_s2_4 = st.columns(3)
-
-                # Download Peak Assignments Table (.CSV)
-                col_dl_s2_2.download_button(
-                    label="📋 Download Peak Assignments (.CSV)",
-                    data=proto_df.to_csv(index=False).encode('utf-8'),
-                    file_name="PeakSig_Peak_Assignments.csv",
-                    mime="text/csv",
-                    key="mb_dl_peak_assign_csv"
+                _render_pattern_download(
+                    bed_download, "📥 Download Prototype BEDs (.ZIP)", "binary_prototypes.zip", "application/zip",
+                    "prototype_beds", lambda: _prototype_bed_archive(proto_df), token=lazy_token,
                 )
-
-                # Download Prototype BEDs Zip
-                zip_buffer = io.BytesIO()
-                with zipfile.ZipFile(zip_buffer, "w") as zf:
-                    for p_id in sorted(proto_df['cluster'].unique()):
-                        p_peaks = proto_df[proto_df['cluster'] == p_id]['peak_id']
-                        coords = p_peaks.str.extract(r'([^:]+):(\d+)-(\d+)')
-                        coords.columns = ['chrom', 'start', 'end']
-                        coords['chrom'] = coords['chrom'].apply(lambda x: x if str(x).startswith('chr') else f"chr{x}")
-                        zf.writestr(f"prototype_{p_id}_peaks.bed", coords.to_csv(sep="\t", header=False, index=False))
-
-                col_dl_s2_3.download_button(
-                    label="📥 Download Prototype BEDs (.ZIP)",
-                    data=zip_buffer.getvalue(),
-                    file_name="binary_prototypes.zip",
-                    mime="application/zip",
-                    type="primary",
-                    key="mb_dl_proto_zip"
-                )
-
-                # Download Consensus Vectors
-                proto_summary = []
-                for p_id in sorted([c for c in proto_df['cluster'].unique() if c != 0]):
-                    peaks = proto_df[proto_df['cluster'] == p_id]['peak_id']
-                    vec = (consensus_df.loc[peaks].mean(axis=0) >= 0.5).astype(int)
-                    vec.name = f"Prototype_{p_id}"
-                    proto_summary.append(vec)
-
-                if proto_summary:
-                    proto_summary_df = pd.DataFrame(proto_summary)
-                    col_dl_s2_4.download_button(
-                        label="📥 Download Consensus Vectors (.TSV)",
-                        data=proto_summary_df.to_csv(sep="\t").encode('utf-8'),
-                        file_name="prototype_consensus_vectors.tsv",
-                        mime="text/tab-separated-values",
-                        key="mb_dl_proto_vecs"
+                profiles = st.session_state.get("mb_prototype_profiles")
+                if profiles is not None and not profiles.empty:
+                    vectors = (profiles >= 0.5).astype(np.uint8)
+                    vectors.index = [f"Prototype_{group}" for group in vectors.index]
+                    _render_pattern_download(
+                        consensus_download, "📥 Download Consensus Vectors (.TSV)", "prototype_consensus_vectors.tsv",
+                        "text/tab-separated-values", "vectors", lambda: vectors.to_csv(sep="\t").encode("utf-8"),
+                    )
+                pattern_result = st.session_state.get("mb_pattern_result")
+                if pattern_result is not None:
+                    _render_pattern_download(
+                        pattern_download, "📥 Download Patterns & Counts (.ZIP)", "PeakSig_Patterns.zip",
+                        "application/zip", "pattern_archive",
+                        lambda: _pattern_archive(pattern_result, consensus_df.columns), token=revision,
                     )
 
         # =====================================================================
@@ -1251,7 +1291,8 @@ def render_tab3(tab_container, show_header=True):
             st.subheader("🎯 Step 3: Epigenetic Driver Discovery (PeakSig Enrichment)")
             st.info(
                 "Identifies the specific transcription factors, histone marks, or cell-type markers "
-                "driving each prototype by testing foreground peaks against the remainder of clustered peaks."
+                "associated with each prototype by comparing its peaks with the other assigned peaks. "
+                "Unassigned peaks are not used in this comparison."
             )
 
             proto_df = st.session_state['mb_cluster_df']
@@ -1291,6 +1332,8 @@ def render_tab3(tab_container, show_header=True):
             if run_enrichment_mb:
                 if not target_prototypes:
                     st.error("🚨 Please select at least one prototype to analyze.")
+                elif len(valid_prototypes) < 2:
+                    st.warning("Prototype enrichment needs at least two assigned prototypes for the comparison.")
                 elif not sel_db_mb or sel_db_mb not in db_config:
                     st.error("🚨 Please select a valid database from the dropdown.")
                 else:
@@ -1303,8 +1346,9 @@ def render_tab3(tab_container, show_header=True):
                         if m_df.index.name == 'track_id':
                             m_df = m_df.reset_index()
 
-                        q_total_global = len(proto_df)
-                        bed_strings_global = proto_df['peak_id'].str.replace(':', '\t', regex=False).str.replace('-', '\t', regex=False) + '\n'
+                        assigned_peaks = proto_df[proto_df["cluster"] != 0]
+                        q_total_global = len(assigned_peaks)
+                        bed_strings_global = assigned_peaks['peak_id'].str.replace(':', '\t', regex=False).str.replace('-', '\t', regex=False) + '\n'
                         bed_bytes_global = ''.join(bed_strings_global).encode('utf-8')
 
                         res_global = run_peaksig(db_p, bed_bytes_global, pbar=None)
@@ -1453,37 +1497,12 @@ def render_tab3(tab_container, show_header=True):
                     st.session_state.get('mb_active_enrich_db', sel_db_mb)
                 )
                 st.markdown("#### Refine factor and sample annotations")
-                res_df, plot_label, enrichment_group_selection_mb = render_factor_grouping_controls(
-                    res_df,
-                    key_prefix="mb_step3_detail",
+                (res_df, plot_label, enrichment_group_selection_mb, top_groups_mb,
+                 min_box_samples_mb, primary_enrich_metric_mb, metric_column) = render_cluster_enrichment_refinement(
+                    res_df, grouping_key="mb_step3_detail", boxplot_key="mb_boxplot",
+                    top_groups_key="mb_step3_top_groups_v2", metric_key="mb_primary_metric_choice",
                     default_label=st.session_state.get('mb_cached_plot_label', 'track_name'),
                     database_name=st.session_state.get('mb_active_enrich_db', sel_db_mb),
-                    prefer_broad_organ="ENCODE" in str(
-                        st.session_state.get('mb_active_enrich_db', sel_db_mb)
-                    ).upper(),
-                    return_selection=True,
-                )
-                top_col_mb, min_col_mb, _ = st.columns([1.2, 1.2, 1.6])
-                top_groups_mb = top_col_mb.number_input(
-                    "Top Factors/Groups",
-                    min_value=1,
-                    max_value=500,
-                    value=25,
-                    step=1,
-                    key="mb_step3_top_groups_v2",
-                    help=(
-                        "Limits only how many ranked factors/groups are displayed. "
-                        "All tracks belonging to those groups are retained in each boxplot."
-                    ),
-                )
-                min_box_samples_mb = render_minimum_boxplot_samples(
-                    key_prefix="mb_boxplot",
-                    container=min_col_mb,
-                    database_name=st.session_state.get('mb_active_enrich_db', sel_db_mb),
-                )
-                primary_enrich_metric_mb, metric_column = render_boxplot_controls(
-                    key_prefix="mb_boxplot",
-                    metric_key="mb_primary_metric_choice",
                 )
 
                 # Rebuild every overview matrix from the filtered tracks. This keeps
@@ -1595,7 +1614,7 @@ def render_tab3(tab_container, show_header=True):
                         st.markdown("**Click a column header to re-sort rows across all panels:**")
                         header_cols = st.columns([1.5] + [1.0] * len(enriched_cluster_ids))
 
-                        if header_cols[0].button("🌐 Global", key="mb_btn_sort_global", use_container_width=True):
+                        if header_cols[0].button("🌐 Global", key="mb_btn_sort_global", width="stretch"):
                             if st.session_state[sort_key] == "Global":
                                 st.session_state[asc_key] = not st.session_state[asc_key]
                             else:
@@ -1606,7 +1625,7 @@ def render_tab3(tab_container, show_header=True):
                         for idx, cid in enumerate(enriched_cluster_ids, start=1):
                             arrow = "▲" if (st.session_state[sort_key] == cid and is_asc) else (
                                 "▼" if st.session_state[sort_key] == cid else "⇅")
-                            if header_cols[idx].button(f"P{cid} {arrow}", key=f"mb_btn_sort_{cid}", use_container_width=True):
+                            if header_cols[idx].button(f"P{cid} {arrow}", key=f"mb_btn_sort_{cid}", width="stretch"):
                                 if st.session_state[sort_key] == cid:
                                     st.session_state[asc_key] = not st.session_state[asc_key]
                                 else:
@@ -1776,14 +1795,16 @@ def render_tab3(tab_container, show_header=True):
                             )
 
                         # --- OVERVIEW DOWNLOADS: SVG & TABLES ---
+                        overview_figure_col, overview_csv_col = st.columns(2)
                         render_plotly_figure_downloads(
                             fig_overview,
                             file_stem="PeakSig_Overview_Drivers",
                             key_prefix="mb_overview_drivers",
                             width=1400,
                             height=chart_height + 100,
+                            container=overview_figure_col,
                         )
-                        st.download_button(
+                        overview_csv_col.download_button(
                             label="📋 Download Overview Pivot (.CSV)",
                             data=vals_or.to_csv().encode('utf-8'),
                             file_name="PeakSig_Overview_Log2OR.csv",
@@ -1907,14 +1928,15 @@ def render_tab3(tab_container, show_header=True):
                             )
 
                             # --- INDIVIDUAL PROTOTYPE DOWNLOADS: SVG & TABLES ---
+                            figure_col_p, col_p_dl2, col_p_dl3 = st.columns(3)
                             render_plotly_figure_downloads(
                                 fig_c,
                                 file_stem=f"PeakSig_Prototype_{cid}_Profile",
                                 key_prefix=f"mb_proto_{cid}_profile",
                                 width=1200,
                                 height=chart_height + 80,
+                                container=figure_col_p,
                             )
-                            col_p_dl2, col_p_dl3 = st.columns(2)
                             col_p_dl2.download_button(
                                 label=f"📋 Download Prototype {cid} Factors (.CSV)",
                                 data=build_enrichment_output(
@@ -1940,7 +1962,7 @@ def render_tab3(tab_container, show_header=True):
                                 "PeakSig_All_Prototype_Tables.csv",
                                 "text/csv",
                                 key=f"mb_dl_all_tables_{cid}",
-                                use_container_width=True,
+                                width="stretch",
                             )
 
                 # This workflow-level step deliberately sits outside the enrichment
@@ -1965,6 +1987,8 @@ def render_tab3(tab_container, show_header=True):
                         source_column_groups=st.session_state.get("mb_display_groups"),
                         continuous_source=False,
                         enrichment_group_filter=enrichment_group_selection_mb,
+                        column_label_font_size=PATTERN_HEATMAP_COLUMN_FONT_SIZE,
+                        tilesig_row_limit=PATTERN_TILESIG_ROW_LIMIT,
                     )
                 elif focused_clusters_mb is not None:
                     st.info(
@@ -1994,13 +2018,13 @@ def render_tab3(tab_container, show_header=True):
                     file_name="PeakSig_All_Track_Records.csv",
                     mime="text/csv",
                     key="mb_dl_all_records_csv",
-                    use_container_width=True,
+                    width="stretch",
                 )
                 st.dataframe(
                     display_table.head(1000).style.format(
                         enrichment_display_formatters(display_table),
                         na_rep="-",
                     ),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )

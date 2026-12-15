@@ -1,5 +1,16 @@
+[global]
+# PeakSig intentionally restores workflow widget values when users revisit a page.
+disableWidgetStateDuplicationWarning = true
+
 [theme]
 base = "light"
 
 [client]
 toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
+
+[server]
+enableXsrfProtection = true
+disconnectedSessionTTL = 300

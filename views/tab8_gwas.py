@@ -33,8 +33,10 @@ from peaksig.colocalization_scope import (
     clean_track_name,
     prepare_grouped_factor_matrix,
     render_factor_annotation_scope,
+    scope_signature,
 )
 from peaksig.ui_databases import render_database_selector
+from peaksig.usage_metrics import UsageRun
 from utils import (
     add_fdr_qvalues,
     build_enrichment_display_table,
@@ -46,9 +48,15 @@ from utils import (
 )
 from peaksig.engine import MatrixMode, MatrixResult, PeakSigEngine, matrix_to_dense
 from peaksig.exceptions import InputValidationError
-from peaksig.heatmap_sampling import subset_heatmap_matrix
+from peaksig.heatmap_sampling import (
+    binary_overlap_counts,
+    sample_heatmap_columns,
+    select_cluster_display_loci,
+    subset_heatmap_matrix,
+)
 from peaksig.heatmap_display import add_row_group_gaps, top_annotation_colors
-from peaksig.heatmap_rendering import render_adaptive_heatmap
+from peaksig.heatmap_rendering import STATIC_HEATMAP_CELL_THRESHOLD, render_adaptive_heatmap
+from peaksig.plot_styling import apply_black_plot_text
 from peaksig.variant_inputs import (
     VariantInputError,
     limit_query_loci,
@@ -65,6 +73,7 @@ from peaksig.ui_grouping import (
     render_responsive_plotly_chart,
 )
 from peaksig.ui_shell import (
+    create_refinement_panels,
     persistent_file_uploader,
     render_boxplot_controls,
     render_minimum_boxplot_samples,
@@ -92,6 +101,159 @@ except ImportError:
 
 DBSNP_LOOKUP_PATH = Path(genome_resource_path("rsid_lookup", "hg38"))
 CONTEXT_MAX_QUERY_LOCI = 200_000
+CONTEXT_HEATMAP_MAX_LOCI = 200_000
+CONTEXT_HEATMAP_MAX_CELLS = 50_000_000
+CONTEXT_HEATMAP_COLUMN_FONT_SIZE = 16
+CONTEXT_HEATMAP_TITLE_FONT_SIZE = 20
+CONTEXT_HEATMAP_LEGEND_FONT_SIZE = 14
+CONTEXT_HEATMAP_LEGEND_TITLE_FONT_SIZE = 15
+CONTEXT_HEATMAP_LEGEND_MARKER_SIZE = 12
+CONTEXT_DISTRIBUTION_FONT_SIZE = 18
+CONTEXT_DISTRIBUTION_TICK_FONT_SIZE = 17
+CONTEXT_DISTRIBUTION_AXIS_TITLE_FONT_SIZE = 19
+SUPERVISED_TARGET_COLOR = "#C62828"
+SUPERVISED_BACKGROUND_COLOR = "#1D3557"
+SUPERVISED_NOT_SIGNIFICANT_COLOR = "#94A3B8"
+
+
+def _add_supervised_significance_class(frame: pd.DataFrame) -> pd.DataFrame:
+    """Assign Target/BG/NS classes without a row-wise Python apply."""
+    result = frame.copy()
+    significant = pd.to_numeric(result["fdr"], errors="coerce").lt(0.05)
+    difference = pd.to_numeric(result["diff_frac"], errors="coerce")
+    result["Significance_Class"] = np.select(
+        [significant & difference.gt(0), significant & difference.lt(0)],
+        ["Significant in Target", "Significant in Background"],
+        default="Not Significant",
+    )
+    return result
+
+
+def _render_lazy_csv_download(
+    frame: pd.DataFrame,
+    *,
+    cache_token: object,
+    key_prefix: str,
+    file_name: str,
+    prepare_label: str,
+    download_label: str,
+    container=None,
+) -> None:
+    """Serialize large CSV exports only after an explicit user request."""
+    host = container if container is not None else st
+    cache_key = f"_peaksig_lazy_csv::{key_prefix}"
+    cached = st.session_state.get(cache_key)
+    if cached is not None and cached.get("token") != cache_token:
+        st.session_state.pop(cache_key, None)
+        cached = None
+    if host.button(
+        prepare_label,
+        key=f"_peaksig_transient_widget::{key_prefix}_prepare",
+        width="stretch",
+    ):
+        started = time.perf_counter()
+        with st.spinner("Preparing the complete CSV export…"):
+            cached = {
+                "token": cache_token,
+                "data": frame.to_csv(index=False).encode("utf-8"),
+                "seconds": time.perf_counter() - started,
+            }
+        st.session_state[cache_key] = cached
+    if cached is None:
+        return
+    host.download_button(
+        download_label,
+        data=cached["data"],
+        file_name=file_name,
+        mime="text/csv",
+        key=f"_peaksig_transient_widget::{key_prefix}_download",
+        on_click="ignore",
+        width="stretch",
+    )
+
+
+def _render_lazy_group_bed_download(
+    assignments: pd.DataFrame,
+    *,
+    locus_column: str,
+    group_column: str,
+    cache_token: object,
+    key_prefix: str,
+    file_name: str,
+    expected_groups: tuple[str, ...] | None = None,
+    container=None,
+) -> None:
+    """Prepare one three-column BED per locus group only when requested."""
+    host = container if container is not None else st
+    cache_key = f"_peaksig_lazy_beds::{key_prefix}"
+    cached = st.session_state.get(cache_key)
+    if cached is not None and cached.get("token") != cache_token:
+        st.session_state.pop(cache_key, None)
+        cached = None
+    if host.button(
+        "Prepare group BED files",
+        key=f"_peaksig_transient_widget::{key_prefix}_prepare",
+        width="stretch",
+    ):
+        started = time.perf_counter()
+        archive = io.BytesIO()
+        with st.spinner("Preparing grouped BED files…"):
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                group_names = list(expected_groups or tuple(
+                    assignments[group_column].dropna().astype(str).drop_duplicates()
+                ))
+                for group_name in group_names:
+                    group_frame = assignments[
+                        assignments[group_column].astype(str) == str(group_name)
+                    ]
+                    coordinates = group_frame[locus_column].astype(str).str.extract(
+                        r"^([^:]+):(\d+)-(\d+)$"
+                    )
+                    coordinates.columns = ["chrom", "start", "end"]
+                    coordinates = coordinates.dropna().copy()
+                    coordinates["chrom"] = coordinates["chrom"].map(
+                        lambda value: value if str(value).startswith("chr") else f"chr{value}"
+                    )
+                    coordinates[["start", "end"]] = coordinates[["start", "end"]].astype(int)
+                    safe_group = "_".join(str(group_name).strip().replace("/", "_").split())
+                    bundle.writestr(
+                        f"{safe_group or 'Unassigned'}.bed",
+                        coordinates.to_csv(sep="\t", header=False, index=False),
+                    )
+        cached = {
+            "token": cache_token,
+            "data": archive.getvalue(),
+            "seconds": time.perf_counter() - started,
+        }
+        st.session_state[cache_key] = cached
+    if cached is None:
+        return
+    host.download_button(
+        "📥 Download group BEDs (.ZIP)",
+        data=cached["data"],
+        file_name=file_name,
+        mime="application/zip",
+        key=f"_peaksig_transient_widget::{key_prefix}_download",
+        on_click="ignore",
+        width="stretch",
+    )
+
+
+def _style_context_distribution_figure(figure: go.Figure) -> go.Figure:
+    """Match context distribution typography to enrichment plots."""
+    figure.update_layout(
+        font=dict(size=CONTEXT_DISTRIBUTION_FONT_SIZE),
+        title_font=dict(size=CONTEXT_HEATMAP_TITLE_FONT_SIZE),
+    )
+    figure.update_xaxes(
+        tickfont=dict(size=CONTEXT_DISTRIBUTION_TICK_FONT_SIZE),
+        title_font=dict(size=CONTEXT_DISTRIBUTION_AXIS_TITLE_FONT_SIZE),
+    )
+    figure.update_yaxes(
+        tickfont=dict(size=CONTEXT_DISTRIBUTION_TICK_FONT_SIZE),
+        title_font=dict(size=CONTEXT_DISTRIBUTION_AXIS_TITLE_FONT_SIZE),
+    )
+    return figure
 
 
 # =========================================================================
@@ -132,6 +294,7 @@ def _default_primary_grouping_index(
     database_name: str,
     *,
     fallback: str = "Factor",
+    prefer_organ: bool = False,
 ) -> int:
     """Choose a registry-aware biological grouping instead of a technical field."""
     if not columns:
@@ -140,7 +303,8 @@ def _default_primary_grouping_index(
         str(column).strip().casefold(): index for index, column in enumerate(columns)
     }
     configured = database_defaults(database_name).get("grouping_annotation")
-    preferred = [configured]
+    preferred = ["Organ"] if prefer_organ else []
+    preferred.append(configured)
     if str(database_id(database_name) or "").startswith("encode_"):
         preferred.extend(["broad_organ", "Organ"])
     preferred.append(fallback)
@@ -167,7 +331,10 @@ def run_peaksig_matrix_backend(
 
 
 def _context_binary_frame(result: MatrixResult) -> pd.DataFrame:
-    return matrix_to_dense(result).astype(np.uint8)
+    dense_df = matrix_to_dense(result).astype(np.uint8)
+    if not dense_df.index.is_unique:
+        dense_df = dense_df.groupby(level=0, sort=False).max()
+    return dense_df
 
 
 def filter_binary_matrix(dense_df: pd.DataFrame, drop_zero_rows: bool = True,
@@ -505,13 +672,24 @@ def generate_combined_landscape_with_mini_hm(
     tf_values_are_percent: bool = False,
     tf_column_groups: list | None = None,
     show_tf_top_annotation: bool = True,
+    column_label_font_size: int | None = None,
+    omit_static_hover: bool = False,
 ):
     n_rows = len(ordered_loci)
     main_cols = list(main_mat_df.columns)
     n_main_cols = len(main_cols)
+    main_column_tick_size = int(column_label_font_size or 8)
+    factor_column_tick_size = int(
+        column_label_font_size or (10 if tf_values_are_percent else 30)
+    )
+    main_col_groups = _normalize_grouping_annotations(
+        main_col_groups,
+        main_cols,
+    ).tolist()
 
     tf_series = pd.Series(tf_col_factors, index=tf_sub_mat.columns) if not tf_sub_mat.empty else pd.Series(dtype=object)
     n_tfs = len(selected_factors)
+    make_hover = not (omit_static_hover and n_rows * (n_main_cols + n_tfs) > STATIC_HEATMAP_CELL_THRESHOLD)
 
     tf_hover_counts = []
     if tf_values_are_percent:
@@ -520,7 +698,8 @@ def generate_combined_landscape_with_mini_hm(
             .fillna(0)
             .to_numpy(dtype=float)
         )
-        tf_hover_counts = [["Aggregated by annotation"] * n_rows for _ in selected_factors]
+        if make_hover:
+            tf_hover_counts = [["Aggregated by annotation"] * n_rows for _ in selected_factors]
     elif heatmap_mode == "Binary (≥1 Overlap)":
         agg_tf_vals = np.zeros((n_rows, n_tfs), dtype=int)
         for f_idx, f in enumerate(selected_factors):
@@ -529,8 +708,9 @@ def generate_combined_landscape_with_mini_hm(
                 hits = tf_sub_mat[f_cols].sum(axis=1)
                 total_t = len(f_cols)
                 agg_tf_vals[:, f_idx] = (hits > 0).astype(int).values
-                tf_hover_counts.append([f"{h}/{total_t}" for h in hits])
-            else:
+                if make_hover:
+                    tf_hover_counts.append([f"{h}/{total_t}" for h in hits])
+            elif make_hover:
                 tf_hover_counts.append(["0/0"] * n_rows)
     else:
         agg_tf_vals = np.zeros((n_rows, n_tfs), dtype=float)
@@ -540,24 +720,21 @@ def generate_combined_landscape_with_mini_hm(
                 hits = tf_sub_mat[f_cols].sum(axis=1)
                 total_t = len(f_cols)
                 agg_tf_vals[:, f_idx] = ((hits / total_t) * 100.0).values
-                tf_hover_counts.append([f"{h}/{total_t}" for h in hits])
-            else:
+                if make_hover:
+                    tf_hover_counts.append([f"{h}/{total_t}" for h in hits])
+            elif make_hover:
                 tf_hover_counts.append(["0/0"] * n_rows)
 
     coordinate_labels = np.asarray(
         [str(locus) for locus in ordered_loci], dtype=object
     )
-    tf_count_hover = (
-        np.asarray(tf_hover_counts, dtype=object).T
-        if tf_hover_counts
-        else np.empty((n_rows, 0), dtype=object)
-    )
-    customdata_tf = np.empty((n_rows, n_tfs, 2), dtype=object)
-    if n_tfs:
-        customdata_tf[:, :, 0] = tf_count_hover
+    customdata_tf = None
+    if make_hover and n_tfs:
+        customdata_tf = np.empty((n_rows, n_tfs, 2), dtype=object)
+        customdata_tf[:, :, 0] = np.asarray(tf_hover_counts, dtype=object).T
         customdata_tf[:, :, 1] = coordinate_labels[:, None]
 
-    uniq_main_grps = sorted(list(set(main_col_groups)))
+    uniq_main_grps = sorted(set(main_col_groups), key=str.casefold)
     n_mg = max(1, len(uniq_main_grps))
     mg_hex = top_annotation_colors(n_mg)
     mg_to_idx = {g: i for i, g in enumerate(uniq_main_grps)}
@@ -567,7 +744,13 @@ def generate_combined_landscape_with_mini_hm(
     for i, g_name in enumerate(uniq_main_grps):
         main_top_colorscale.extend([[i / n_mg, mg_hex[i]], [(i + 1) / n_mg, mg_hex[i]]])
 
-    tf_top_groups = list(tf_column_groups or selected_factors)
+    if tf_column_groups:
+        tf_top_groups = _normalize_grouping_annotations(
+            tf_column_groups,
+            range(len(tf_column_groups)),
+        ).tolist()
+    else:
+        tf_top_groups = [str(factor) for factor in selected_factors]
     unique_tf_groups = list(dict.fromkeys(tf_top_groups))
     show_tf_annotation_legend = bool(tf_column_groups) and not tf_values_are_percent
     n_tf_groups = max(1, len(unique_tf_groups))
@@ -728,8 +911,9 @@ def generate_combined_landscape_with_mini_hm(
             continuous_ceiling = float(finite_values.max()) if finite_values.size else 1.0
         continuous_ceiling = max(continuous_ceiling, 1e-9)
     main_hover_value = "Signal" if continuous_main else "Overlap state"
-    main_customdata = np.empty((n_rows, n_main_cols, 3), dtype=object)
-    if n_main_cols:
+    main_customdata = None
+    if make_hover and n_main_cols:
+        main_customdata = np.empty((n_rows, n_main_cols, 3), dtype=object)
         main_customdata[:, :, 0] = np.asarray(main_cols, dtype=object)[None, :]
         main_customdata[:, :, 1] = np.asarray(main_col_groups, dtype=object)[None, :]
         main_customdata[:, :, 2] = coordinate_labels[:, None]
@@ -738,9 +922,9 @@ def generate_combined_landscape_with_mini_hm(
         x=list(range(n_main_cols)),
         y=list(range(n_rows)),
         colorscale=main_colorscale,
-        zmin=0.0 if continuous_main else None,
+        zmin=0.0,
         zmid=(continuous_ceiling / 2.0) if continuous_main else None,
-        zmax=continuous_ceiling if continuous_main else None,
+        zmax=continuous_ceiling if continuous_main else 1.0,
         showscale=False,
         customdata=main_customdata,
         hovertemplate=(
@@ -880,7 +1064,7 @@ def generate_combined_landscape_with_mini_hm(
             colorbar=motif_colorbar,
             customdata=np.repeat(
                 coordinate_labels[:, None], len(motif_matrix.columns), axis=1
-            ),
+            ) if make_hover else None,
             hovertemplate=(
                 motif_hover.replace(
                     "<b>Locus Rank:</b> %{y}",
@@ -912,12 +1096,14 @@ def generate_combined_landscape_with_mini_hm(
         xaxis6=dict(
             side='bottom', tickangle=-45, tickmode='array',
             tickvals=list(range(n_main_cols)), ticktext=truncated_main_ticks,
-            showticklabels=n_main_cols <= 25, tickfont=dict(size=8, color="#222222")
+            showticklabels=n_main_cols <= 25,
+            tickfont=dict(size=main_column_tick_size, color="#222222")
         ),
         xaxis7=dict(showticklabels=False, fixedrange=True),
         xaxis8=dict(
             side='bottom', tickangle=-25,
-            showticklabels=n_tfs <= 25, tickfont=dict(size=10, color="#222222")
+            showticklabels=n_tfs <= 25,
+            tickfont=dict(size=factor_column_tick_size, color="#222222")
         ),
         yaxis1=dict(showticklabels=False, showgrid=False, zeroline=False),
         yaxis2=dict(showticklabels=False, showgrid=False, zeroline=False),
@@ -953,7 +1139,8 @@ def generate_combined_landscape_with_mini_hm(
     fig.update_xaxes(
         side='bottom', tickangle=-45, tickmode='array',
         tickvals=list(range(n_main_cols)), ticktext=truncated_main_ticks,
-        showticklabels=n_main_cols <= 25, tickfont=dict(size=8, color="#222222"), row=2, col=2,
+        showticklabels=n_main_cols <= 25,
+        tickfont=dict(size=main_column_tick_size, color="#222222"), row=2, col=2,
     )
     fig.update_yaxes(
         showticklabels=False, showgrid=False, zeroline=False, autorange='reversed',
@@ -961,7 +1148,7 @@ def generate_combined_landscape_with_mini_hm(
     )
     fig.update_xaxes(
         side='bottom', tickangle=-25, showticklabels=n_tfs <= 25,
-        tickfont=dict(size=10 if tf_values_are_percent else 30, color="#222222"),
+        tickfont=dict(size=factor_column_tick_size, color="#222222"),
         row=2, col=4,
     )
     fig.update_yaxes(showticklabels=False, showgrid=False, zeroline=False, autorange='reversed', row=2, col=4)
@@ -1098,6 +1285,29 @@ def _rank_focused_factors(
 # STREAMLIT TAB 8 UI RENDERING
 # =========================================================================
 
+def _render_context_annotation_refinement(
+    frame, *, factor, grouping, filter_key, boxplot_key, metric_key, dot_size_key,
+):
+    if grouping == "None (General Enrichment)" or factor != "ALL Factors":
+        dot_size_key = None
+    annotation_panel, plot_col = create_refinement_panels(
+        key_prefix=boxplot_key, show_annotation_filters=bool(available_grouping_columns(frame)),
+    )
+    selected_filter = None
+    if annotation_panel is not None:
+        with annotation_panel:
+            selected_filter = render_grouping_annotation_filter(
+                frame, key_prefix=filter_key, factor_value=factor,
+            )
+    with plot_col:
+        metric, metric_column = render_boxplot_controls(
+            key_prefix=boxplot_key, metric_key=metric_key,
+            expander_key=f"{boxplot_key}_plot_settings", dot_size_key=dot_size_key,
+        )
+    dot_metric = st.session_state[dot_size_key] if dot_size_key else "Enrichment Score"
+    return selected_filter, metric, metric_column, dot_metric
+
+
 def render_tab8(tab_container, show_header=True):
     with tab_container:
         if show_header:
@@ -1132,6 +1342,12 @@ def render_tab8(tab_container, show_header=True):
             't8_query_input_summary': None,
             't8_query_sampling_notice': None,
             't8_query_input_format': None,
+            't8_supervised_revision': 0,
+            't8_supervised_order_cache': None,
+            't8_supervised_matrix_cache': None,
+            't8_supervised_distribution_cache': None,
+            't8_supervised_timings': {},
+            't8_s2_coloc_applied_config': None,
         }
         for k, v in state_defaults.items():
             if k not in st.session_state:
@@ -1142,7 +1358,7 @@ def render_tab8(tab_container, show_header=True):
         # =====================================================================
         input_col, database_col = st.columns(2)
         with input_col:
-            with st.container(border=True):
+            with st.container(border=True, gap="xsmall"):
                 query_title_col, bed_example_col, rsid_example_col = st.columns(
                     [2.5, 1.15, 1.15], vertical_alignment="center"
                 )
@@ -1286,10 +1502,6 @@ def render_tab8(tab_container, show_header=True):
                             "VCF coordinates are treated as hg38 and converted from 1-based POS; PeakSig does not filter VCF records."
                         ),
                     )
-                    st.caption(
-                        "Single-base loci are supported. In BED, encode one base as `[start, start + 1)`; "
-                        "VCF `POS` is interpreted as 1-based. Upload a pre-filtered VCF."
-                    )
                 else:
                     uploaded_rsids = persistent_file_uploader(
                         "Upload dbSNP rsID list",
@@ -1342,7 +1554,8 @@ def render_tab8(tab_container, show_header=True):
                         "variant span is retained, including deletion length, before expansion."
                     )
                 sampling_seed = None
-                with st.expander(f"Large inputs · {CONTEXT_MAX_QUERY_LOCI:,}-locus limit"):
+                large_inputs_col, sparsity_col = st.columns(2, gap="small")
+                with large_inputs_col.expander(f"Large inputs · {CONTEXT_MAX_QUERY_LOCI:,}-locus limit"):
                     if st.checkbox(
                         "Subsample larger inputs",
                         key="t8_subsample_large_input",
@@ -1358,26 +1571,24 @@ def render_tab8(tab_container, show_header=True):
                             help="Use the same seed and input file to reproduce the subset.",
                             **seed_default,
                         ))
-                st.markdown("##### Matrix sparsity")
-                sparsity_col, track_col = st.columns(2)
-                drop_zeros = sparsity_col.checkbox(
-                    "Drop inactive loci",
-                    value=True,
-                    key="t8_drop_zeros",
-                    help="Remove loci with zero overlaps across every retained reference track.",
-                )
-                max_zero_pct = track_col.slider(
-                    "Track sparsity cutoff",
-                    min_value=50,
-                    max_value=100,
-                    value=95,
-                    step=1,
-                    help="Maximum percentage of zero-valued loci allowed in a retained track.",
-                    key="t8_max_zero_pct",
-                ) / 100.0
+                with sparsity_col.expander("Matrix sparsity", key="t8_sparsity_options"):
+                    drop_zeros = st.checkbox(
+                        "Drop inactive loci",
+                        value=True,
+                        key="t8_drop_zeros",
+                        help="Remove loci with no overlap in any reference track passing the collection filters.",
+                    )
+                    max_zero_pct = st.slider(
+                        "Track sparsity cutoff",
+                        min_value=50,
+                        max_value=100,
+                        value=95,
+                        step=1,
+                        help="Maximum percentage of zero-valued loci allowed in a retained track.",
+                        key="t8_max_zero_pct",
+                    ) / 100.0
 
-                matrix_export_host_t8 = st.container()
-                build_col, reset_col = st.columns(2)
+                build_col, reset_col = st.columns(2, gap="small")
                 submit_build = build_col.button(
                     "🔨 Ingest & Build Matrix",
                     type="primary",
@@ -1389,6 +1600,7 @@ def render_tab8(tab_container, show_header=True):
                     key="t8_reset_btn",
                     width="stretch",
                 )
+                matrix_export_host_t8 = st.container(gap="xsmall")
             render_example_banner("t8_example_id")
 
         with database_col:
@@ -1415,7 +1627,13 @@ def render_tab8(tab_container, show_header=True):
             for k, v in state_defaults.items():
                 st.session_state[k] = v
             for key in list(st.session_state):
-                if key.startswith(("t8_motif_", "t8_s1_motif_", "t8_s2_motif_")):
+                if key.startswith((
+                    "t8_motif_",
+                    "t8_s1_motif_",
+                    "t8_s2_motif_",
+                    "t8_s1_meta_col_v2::",
+                    "t8_s2_meta_col_v2::",
+                )):
                     del st.session_state[key]
             st.session_state.pop("t8_example_id", None)
             st.session_state.pop("t8_example_pending_build", None)
@@ -1533,6 +1751,12 @@ def render_tab8(tab_container, show_header=True):
                     st.session_state["t8_enrich_res"] = None
                     st.session_state["t8_fisher_res"] = None
                     st.session_state["t8_sec2_enrich_res"] = None
+                    st.session_state["t8_supervised_revision"] += 1
+                    st.session_state["t8_supervised_order_cache"] = None
+                    st.session_state["t8_supervised_matrix_cache"] = None
+                    st.session_state["t8_supervised_distribution_cache"] = None
+                    st.session_state["t8_supervised_timings"] = {}
+                    st.session_state["t8_s2_coloc_applied_config"] = None
                     st.session_state["t8_available_tissues"] = None
                     st.session_state['t8_ordered_samples'] = None
                     st.session_state["t8_query_variant_table"] = pending_variant_table
@@ -1573,6 +1797,12 @@ def render_tab8(tab_container, show_header=True):
 
         active_db_key = st.session_state["t8_active_db"]
         mat_base = st.session_state["t8_filtered_base_matrix"]
+        # Older sessions and user-supplied BED files may still contain the
+        # same coordinate more than once. Collapse duplicate locus rows before
+        # any statistical ordering or heatmap reindexing.
+        if not mat_base.index.is_unique:
+            mat_base = mat_base.groupby(level=0, sort=False).max()
+            st.session_state["t8_filtered_base_matrix"] = mat_base
         meta_df = get_cached_metadata_for_db(active_db_key, db_config[active_db_key]["map"])
 
         if not st.session_state.get("t8_executed"):
@@ -1676,11 +1906,15 @@ def render_tab8(tab_container, show_header=True):
             heatmap_max_rows_value = hm_c2.number_input(
                 "Maximum loci shown",
                 min_value=50,
-                max_value=20000,
+                max_value=CONTEXT_HEATMAP_MAX_LOCI,
                 value=20000,
                 step=50,
                 key="t8_heatmap_max_rows",
-                help="Maximum number of loci rendered in the interactive heatmap; the full matrix remains available for analysis.",
+                help=(
+                    "Display up to 200,000 loci without changing analysis results. For an unsupervised "
+                    "K-means landscape, extra loci can be assigned to existing clusters just for display. "
+                    "Dynamic Tree Cut displays only loci included in the hierarchical fit."
+                ),
             )
             heatmap_max_columns_value = hm_c1.number_input(
                 "Maximum tracks shown",
@@ -1689,7 +1923,7 @@ def render_tab8(tab_container, show_header=True):
                 value=10000,
                 step=10,
                 key="t8_heatmap_max_columns",
-                help="Maximum number of reference tracks rendered in the heatmap before track sampling is applied.",
+                help="Upper limit on plotted tracks. Very large landscapes may sample additional tracks to keep memory bounded.",
             )
             heatmap_column_strategy_value = hm_c2.selectbox(
                 "Track sampling",
@@ -1738,6 +1972,7 @@ def render_tab8(tab_container, show_header=True):
                     default_meta_idx_s1 = _default_primary_grouping_index(
                         candidate_meta_cols,
                         active_db_key,
+                        prefer_organ=True,
                     )
                     chosen_meta_col_s1 = st.selectbox(
                         "Primary Grouping Annotation Field:",
@@ -1840,33 +2075,35 @@ def render_tab8(tab_container, show_header=True):
                                                  key="t8_max_k", help="Remove loci overlapping more than this number of reference tracks.")
                 min_loci_display = min(100, max(1, len(mat_filt_s1)))
                 max_peaks_sample = col_k3.number_input(
-                    "Max Loci to Display",
+                    "Maximum loci used to fit clusters",
                     min_loci_display,
                     50000,
                     max(min_loci_display, min(10000, len(mat_filt_s1))),
                     step=500,
                     key="t8_max_peaks",
-                    help="Maximum number of loci sampled for the clustering heatmap.",
+                    help="Controls the number of loci used to fit clusters. The separate display limit does not refit clusters.",
                 )
 
                 if st.button("🚀 Run Clustering & Landscape", type="primary", key="t8_run_cluster_btn"):
-                    with st.spinner("Clustering loci and grouping columns by annotation..."):
+                    with st.spinner("Clustering loci and grouping columns by annotation..."), UsageRun("gwas"):
                         if min_over_k > max_over_k:
                             st.error("🚨 'Min Active Samples per Locus' cannot be greater than 'Max Active Samples per Locus'.")
                             st.stop()
 
                         row_sums = mat_filt_s1.sum(axis=1)
-                        subset_df = mat_filt_s1[(row_sums >= min_over_k) & (row_sums <= max_over_k)]
+                        eligible_counts = row_sums[(row_sums >= min_over_k) & (row_sums <= max_over_k)].astype(np.int64)
 
-                        if subset_df.empty:
+                        if eligible_counts.empty:
                             st.warning("⚠️ No loci matched the specified criteria.")
                             st.stop()
 
-                        if len(subset_df) > max_peaks_sample:
-                            top_idx = subset_df.var(axis=1).nlargest(int(max_peaks_sample)).index
-                            mat_active = subset_df.loc[top_idx].copy()
+                        if len(eligible_counts) > max_peaks_sample:
+                            # For binary data variance is proportional to k*(n-k).
+                            variance_rank = eligible_counts * (n_samples_s1 - eligible_counts)
+                            fitted_loci = variance_rank.nlargest(int(max_peaks_sample)).index
                         else:
-                            mat_active = subset_df.copy()
+                            fitted_loci = eligible_counts.index
+                        mat_active = mat_filt_s1.loc[fitted_loci]
 
                         active_cols = list(mat_active.columns)
 
@@ -1966,7 +2203,6 @@ def render_tab8(tab_container, show_header=True):
                         ordered_clusters = cluster_labels[sort_order]
                         ordered_peaks = mat_active.index[sort_order]
                         unique_clusters = np.unique(ordered_clusters)
-                        n_clust = len(unique_clusters)
 
                         # Extension-agnostic track metadata matching
                         meta_clean_s1 = meta_df.drop_duplicates(subset=["track_name"]).copy()
@@ -2008,39 +2244,60 @@ def render_tab8(tab_container, show_header=True):
                         if not ordered_samples:
                             ordered_samples = list(active_cols)
 
-                        ordered_bin = mat_active.loc[ordered_peaks, ordered_samples]
-                        ordered_bin_plot, plot_row_positions, plot_columns = subset_heatmap_matrix(
-                            ordered_bin,
-                            col_meta_series,
-                            min_row_overlaps=int(heatmap_min_overlaps),
-                            max_rows=int(heatmap_max_rows),
-                            max_columns=int(heatmap_max_columns),
-                            column_strategy=heatmap_column_strategy,
+                        predict_display_groups = None
+                        if selected_method == "K-Means (Default)":
+                            label_codes = np.array([cluster_remap.get(label, 0) for label in range(1, int(k_val) + 1)])
+
+                            def predict_display_groups(batch):
+                                return label_codes[km.predict(pca_latent.transform(batch))]
+
+                        ordered_peaks_plot, ordered_clusters_plot, extra_display_loci = select_cluster_display_loci(
+                            mat_filt_s1,
+                            ordered_peaks,
+                            ordered_clusters,
+                            eligible_counts,
+                            min_overlaps=int(heatmap_min_overlaps),
+                            limit=int(heatmap_max_rows),
+                            predict_groups=predict_display_groups,
                         )
-                        ordered_clusters_plot = ordered_clusters[plot_row_positions]
-                        ordered_peaks_plot = np.asarray(ordered_peaks)[plot_row_positions]
+                        plot_columns = sample_heatmap_columns(
+                            ordered_samples,
+                            col_meta_series,
+                            int(heatmap_max_columns),
+                            heatmap_column_strategy,
+                            row_count=len(ordered_peaks_plot),
+                            max_cells=CONTEXT_HEATMAP_MAX_CELLS,
+                        )
+                        ordered_bin_plot = mat_filt_s1.loc[ordered_peaks_plot, plot_columns]
+                        requested_plot_columns = min(len(ordered_samples), int(heatmap_max_columns))
+                        if len(plot_columns) < requested_plot_columns:
+                            st.info(
+                                f"The heatmap shows {len(plot_columns):,} of {requested_plot_columns:,} requested tracks "
+                                "to keep the display within its memory limit. Analysis results are unchanged."
+                            )
                         if ordered_bin_plot.empty:
                             st.warning("No loci meet the heatmap minimum-overlap threshold. The full analysis results are still available.")
-                            ordered_bin_plot = ordered_bin.iloc[0:0, :min(len(ordered_bin.columns), int(heatmap_max_columns))]
-                            plot_columns = list(ordered_bin_plot.columns)
+
+                        unique_plot_clusters = np.union1d(unique_clusters, ordered_clusters_plot)
+                        n_plot_clusters = len(unique_plot_clusters)
 
                         set1_cmap = plt.get_cmap('Set1')
                         set1_colors = [matplotlib.colors.to_hex(set1_cmap(i)) for i in range(9)]
-                        if n_clust > 9:
+                        if n_plot_clusters > 9:
                             set2_cmap = plt.get_cmap('Dark2')
                             set1_colors += [matplotlib.colors.to_hex(set2_cmap(i)) for i in range(8)]
 
                         cluster_hex_map = {}
-                        for c_val in unique_clusters:
+                        for c_val in unique_plot_clusters:
                             cluster_hex_map[c_val] = "#CBD5E1" if c_val == 0 else set1_colors[
                                 (int(c_val) - 1) % len(set1_colors)]
 
                         cluster_color_map = []
-                        for i, c_val in enumerate(unique_clusters):
+                        for i, c_val in enumerate(unique_plot_clusters):
                             color = cluster_hex_map[c_val]
-                            cluster_color_map.extend([[i / n_clust, color], [(i + 1) / n_clust, color]])
+                            cluster_color_map.extend([[i / n_plot_clusters, color], [(i + 1) / n_plot_clusters, color]])
 
-                        cluster_to_idx = {c: i for i, c in enumerate(unique_clusters)}
+                        cluster_to_idx = {c: i for i, c in enumerate(unique_plot_clusters)}
                         row_cluster_indices = np.array([cluster_to_idx[c] for c in ordered_clusters_plot])
 
                         raw_col_names = list(plot_columns)
@@ -2079,6 +2336,8 @@ def render_tab8(tab_container, show_header=True):
                             x=x_coords,
                             y=[chosen_meta_col_s1],
                             colorscale=group_color_map,
+                            zmin=-0.5,
+                            zmax=n_groups - 0.5,
                             showscale=False,
                             customdata=np.array([[display_col_names[j], sample_groups[j]] for j in range(n_cols)]).reshape(1,
                                                                                                                            n_cols,
@@ -2091,6 +2350,8 @@ def render_tab8(tab_container, show_header=True):
                             x=["Cluster"],
                             y=y_coords,
                             colorscale=cluster_color_map,
+                            zmin=-0.5,
+                            zmax=n_plot_clusters - 0.5,
                             showscale=False,
                             hoverinfo="text",
                             text=[f"Cluster {c}" if c != 0 else "Unassigned (0)" for c in ordered_clusters_plot],
@@ -2102,6 +2363,8 @@ def render_tab8(tab_container, show_header=True):
                             x=x_coords,
                             y=y_coords,
                             colorscale=[[0.0, '#EAECEF'], [0.5, '#EAECEF'], [0.5, '#1B365D'], [1.0, '#1B365D']],
+                            zmin=0,
+                            zmax=1,
                             showscale=False,
                             hovertemplate=(
                                 "<b>Track:</b> %{x}<br>"
@@ -2117,7 +2380,7 @@ def render_tab8(tab_container, show_header=True):
                         )
 
                         cluster_centers = []
-                        for c_val in unique_clusters:
+                        for c_val in unique_plot_clusters:
                             c_indices = np.where(ordered_clusters_plot == c_val)[0]
                             if len(c_indices) > 0:
                                 center_idx = int(round(float(np.mean(c_indices))))
@@ -2140,36 +2403,63 @@ def render_tab8(tab_container, show_header=True):
                         for i, g_val in enumerate(unique_groups):
                             fig_bin.add_trace(go.Scatter(
                                 x=[None], y=[None], mode='markers',
-                                marker=dict(size=10, symbol='square', color=group_hex[i]),
+                                marker=dict(
+                                    size=CONTEXT_HEATMAP_LEGEND_MARKER_SIZE,
+                                    symbol='square',
+                                    color=group_hex[i],
+                                ),
                                 name=g_val, legendgroup="Group",
                                 legendgrouptitle_text=chosen_meta_col_s1,
-                                legendgrouptitle_font=dict(color="#111111", size=11),
+                                legendgrouptitle_font=dict(
+                                    color="#111111",
+                                    size=CONTEXT_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                                ),
                                 showlegend=True
                             ))
 
                         fig_bin.add_trace(go.Scatter(
                             x=[None], y=[None], mode='markers',
-                            marker=dict(size=10, symbol='square', color='#1B365D'),
+                            marker=dict(
+                                size=CONTEXT_HEATMAP_LEGEND_MARKER_SIZE,
+                                symbol='square',
+                                color='#1B365D',
+                            ),
                             name="1 (yes)", legendgroup="Overlap state",
                             legendgrouptitle_text="Overlap state",
-                            legendgrouptitle_font=dict(color="#111111", size=11),
+                            legendgrouptitle_font=dict(
+                                color="#111111",
+                                size=CONTEXT_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                            ),
                             showlegend=True
                         ))
                         fig_bin.add_trace(go.Scatter(
                             x=[None], y=[None], mode='markers',
-                            marker=dict(size=10, symbol='square', color='#EAECEF', line=dict(color='#CBD5E1', width=1)),
+                            marker=dict(
+                                size=CONTEXT_HEATMAP_LEGEND_MARKER_SIZE,
+                                symbol='square',
+                                color='#EAECEF',
+                                line=dict(color='#CBD5E1', width=1),
+                            ),
                             name="0 (no)", legendgroup="Overlap state",
                             showlegend=True
                         ))
 
-                        for c_val in unique_clusters:
+                        visible_clusters = np.unique(ordered_clusters_plot)
+                        for c_val in visible_clusters:
                             label_name = f"Cluster {c_val}" if c_val != 0 else "Unassigned (0)"
                             fig_bin.add_trace(go.Scatter(
                                 x=[None], y=[None], mode='markers',
-                                marker=dict(size=10, symbol='square', color=cluster_hex_map[c_val]),
+                                marker=dict(
+                                    size=CONTEXT_HEATMAP_LEGEND_MARKER_SIZE,
+                                    symbol='square',
+                                    color=cluster_hex_map[c_val],
+                                ),
                                 name=label_name, legendgroup="Clusters",
-                                legendgrouptitle_text="Locus Clusters" if c_val == unique_clusters[0] else None,
-                                legendgrouptitle_font=dict(color="#111111", size=11) if c_val == unique_clusters[0] else None,
+                                legendgrouptitle_text="Locus Clusters" if c_val == visible_clusters[0] else None,
+                                legendgrouptitle_font=dict(
+                                    color="#111111",
+                                    size=CONTEXT_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                                ) if c_val == visible_clusters[0] else None,
                                 showlegend=True
                             ))
 
@@ -2183,13 +2473,20 @@ def render_tab8(tab_container, show_header=True):
                         else:
                             method_info = f"PCA ({pc_choice})"
 
+                        display_detail = (
+                            f"{len(ordered_peaks_plot):,} shown; {extra_display_loci:,} assigned for display only"
+                            if extra_display_loci else f"{len(ordered_peaks_plot):,} of {len(ordered_peaks):,} loci"
+                        )
                         fig_bin.update_layout(
                             title=dict(
                                 text=(
-                                    f"<b>Discrete Binary Presence</b> — {method_info} ({len(ordered_bin_plot):,} of {len(ordered_bin):,} Loci)<br>"
+                                    f"<b>Discrete Binary Presence</b> — {method_info} ({display_detail})<br>"
                                     f"<sup><b>Grouping Field:</b> {chosen_meta_col_s1} | <b>Target Factor:</b> {selected_factor_s1}</sup>"
                                 ),
-                                font=dict(color="#111111", size=14)
+                                font=dict(
+                                    color="#111111",
+                                    size=CONTEXT_HEATMAP_TITLE_FONT_SIZE,
+                                )
                             ),
                             xaxis1=dict(showticklabels=False, showgrid=False, zeroline=False),
                             xaxis2=dict(showticklabels=False, showgrid=False, zeroline=False),
@@ -2203,11 +2500,11 @@ def render_tab8(tab_container, show_header=True):
                             yaxis4=dict(showticklabels=False, showgrid=False, zeroline=False, autorange='reversed',
                                         title=None),
                             height=640,
-                            margin=dict(l=40, t=70, b=120, r=240),
+                            margin=dict(l=40, t=70, b=120, r=300),
                             template="plotly_white",
                             paper_bgcolor='white',
                             plot_bgcolor='white',
-                            legend=dict(y=1.0, x=1.02, yanchor="top", xanchor="left", font=dict(size=10, color="#222222"),
+                            legend=dict(y=1.0, x=1.02, yanchor="top", xanchor="left", font=dict(size=CONTEXT_HEATMAP_LEGEND_FONT_SIZE, color="#222222"),
                                         bgcolor="rgba(255, 255, 255, 0.95)", bordercolor="#E0E0E0", borderwidth=1)
                         )
 
@@ -2223,16 +2520,18 @@ def render_tab8(tab_container, show_header=True):
                     render_adaptive_heatmap(
                         st.session_state['t8_heatmap_fig'],
                         key="t8_primary_heatmap",
+                        prefer_tilesig=True,
                     )
 
+                    figure_col_s1, col_dl2, col_dl3 = st.columns(3)
                     render_plotly_figure_downloads(
                         st.session_state['t8_heatmap_fig'],
                         file_stem="PeakSig_Epigenetic_Context_Landscape",
                         key_prefix="t8_context_landscape",
                         width=1400,
                         height=750,
+                        container=figure_col_s1,
                     )
-                    col_dl2, col_dl3 = st.columns(2)
                     col_dl2.download_button("📋 Download Assignments (.CSV)", proto_df.to_csv(index=False).encode('utf-8'),
                                             "PeakSig_Epigenetic_Context_Assignments.csv", "text/csv", key="t8_dl_assign_csv")
 
@@ -2298,9 +2597,15 @@ def render_tab8(tab_container, show_header=True):
                     for c in sub_mat_eval.columns:
                         c_clean = pd.Series([c]).astype(str).str.strip().str.replace(clean_pat, "", regex=True).iloc[0]
                         col_annotations_list.append(clean_lookup_eval.get(c_clean, exact_lookup_eval.get(c, "Unannotated")))
-                    col_annotations = pd.Series(col_annotations_list, index=sub_mat_eval.columns)
+                    col_annotations = _normalize_grouping_annotations(
+                        col_annotations_list,
+                        sub_mat_eval.columns,
+                    )
 
-                    unique_annots = sorted([a for a in col_annotations.unique() if a not in ["nan", "None", "", "Unannotated"]])
+                    unique_annots = sorted(
+                        [a for a in col_annotations.unique().tolist() if a != "Unannotated"],
+                        key=str.casefold,
+                    )
 
                     dist_records = []
                     for ann in unique_annots:
@@ -2362,7 +2667,7 @@ def render_tab8(tab_container, show_header=True):
                         fig_dist_box.update_layout(
                             title=dict(
                                 text=(
-                                    f"<b>{chosen_meta_col_s1} Accessibility Distribution ({cluster_label_hdr})</b><br>"
+                                    f"<b>{chosen_meta_col_s1} Overlap Distribution ({cluster_label_hdr})</b><br>"
                                     f"<sup><b>Target Factor:</b> {selected_factor_s1} | Evaluated across {len(sub_mat_eval):,} Loci</sup>"
                                 ),
                                 font=dict(size=14, color="#111111")
@@ -2385,6 +2690,7 @@ def render_tab8(tab_container, show_header=True):
                             ),
                             margin=dict(l=220, t=90, b=30, r=40)
                         )
+                        fig_dist_box = _style_context_distribution_figure(fig_dist_box)
 
                         render_responsive_plotly_chart(
                             fig_dist_box, key="t8_summary_dist_boxplot", viewport_fraction=0.5
@@ -2393,14 +2699,16 @@ def render_tab8(tab_container, show_header=True):
                         distribution_stem = (
                             f"PeakSig_{cluster_label_hdr.replace(' ', '_')}_{chosen_meta_col_s1}_Dist"
                         )
+                        distribution_figure_col_s1, distribution_csv_col_s1 = st.columns(2)
                         render_plotly_figure_downloads(
                             fig_dist_box,
                             file_stem=distribution_stem,
                             key_prefix="t8_cluster_distribution",
                             width=1200,
                             height=box_chart_height + 60,
+                            container=distribution_figure_col_s1,
                         )
-                        st.download_button(
+                        distribution_csv_col_s1.download_button(
                             "📋 Download Distribution Data (.CSV)",
                             df_dist_plot.to_csv(index=False).encode('utf-8'),
                             f"PeakSig_{cluster_label_hdr.replace(' ', '_')}_{chosen_meta_col_s1}_Dist.csv",
@@ -2593,7 +2901,7 @@ def render_tab8(tab_container, show_header=True):
                             "PeakSig_All_Context_Cluster_Tables.csv",
                             "text/csv",
                             key="t8_download_all_cluster_tables",
-                            use_container_width=True,
+                            width="stretch",
                         )
                         active_enrich_db_key = st.session_state.get('t8_active_enrich_db', '')
                         active_enrich_db = active_enrich_db_key.upper()
@@ -2615,7 +2923,10 @@ def render_tab8(tab_container, show_header=True):
                         st.markdown("---")
                         st.subheader("Refine factor and sample annotations")
 
-                        col_g1, col_g2, col_g3, col_g4 = st.columns([1.5, 1.5, 1.2, 1.1])
+                        if has_factor_metadata_ib:
+                            col_g1, col_g2, col_g3, col_g4 = st.columns([1.5, 1.5, 1.2, 1.1], gap="small")
+                        else:
+                            col_g1, col_g4 = st.columns(2, gap="small")
 
                         if has_factor_metadata_ib:
                             grouping_candidates_ib = [c for c in candidate_meta_cols if c in res_df_all.columns]
@@ -2693,17 +3004,6 @@ def render_tab8(tab_container, show_header=True):
                                 help="Maximum number of top-ranked factors or annotation groups to display."
                             )
 
-                            if global_group_ib != "None (General Enrichment)" and global_factor_ib == "ALL Factors":
-                                dot_metric_ib = st.radio(
-                                    "Dot Size Represents:",
-                                    options=["Enrichment Score", "Number of Database Tracks"],
-                                    horizontal=True,
-                                    key="t8_ib_dot_size_metric",
-                                    help="Choose whether point size represents enrichment magnitude or group track count."
-                                )
-                            else:
-                                dot_metric_ib = "Enrichment Score"
-
                         else:
                             col_map_t1 = {c.lower(): c for c in res_df_all.columns}
                             chosen_l_t1 = 'track_name'
@@ -2727,21 +3027,18 @@ def render_tab8(tab_container, show_header=True):
                             )
                             global_factor_ib = "ALL Factors"
                             global_group_ib = "None (General Enrichment)"
-                            dot_metric_ib = "Enrichment Score"
 
-                        selected_group_values_ib = render_grouping_annotation_filter(
-                            res_df_all,
-                            key_prefix=f"t8_unsup_group_filter::{active_enrich_db}",
-                            factor_value=global_factor_ib,
-                        )
                         min_box_samples_ib = render_minimum_boxplot_samples(
                             key_prefix="t8_unsup_boxplot",
                             container=col_g4,
                             database_name=active_enrich_db_key,
                         )
-                        primary_enrich_metric, metric_column = render_boxplot_controls(
-                            key_prefix="t8_unsup_boxplot",
+                        (selected_group_values_ib, primary_enrich_metric,
+                         metric_column, dot_metric_ib) = _render_context_annotation_refinement(
+                            res_df_all, factor=global_factor_ib, grouping=global_group_ib,
+                            filter_key=f"t8_unsup_group_filter::{active_enrich_db}", boxplot_key="t8_unsup_boxplot",
                             metric_key="t8_enrich_metric_choice",
+                            dot_size_key="t8_ib_dot_size_metric",
                         )
                         cluster_ids_available = sorted(res_df_all['Cluster_ID'].unique())
                         ib_cluster_tabs = st.tabs([f"🎯 Cluster {cid}" for cid in cluster_ids_available])
@@ -3121,7 +3418,7 @@ def render_tab8(tab_container, show_header=True):
                             file_name="PeakSig_context_cluster_enrichment.csv",
                             mime="text/csv",
                             key="t8_download_cluster_enrichment_table",
-                            use_container_width=True,
+                            width="stretch",
                             help="Download the complete displayed cluster-enrichment table.",
                         )
                         st.dataframe(
@@ -3129,7 +3426,7 @@ def render_tab8(tab_container, show_header=True):
                                 enrichment_display_formatters(cluster_display_table),
                                 na_rep="-",
                             ),
-                            use_container_width=True,
+                            width="stretch",
                             hide_index=True,
                         )
 
@@ -3327,11 +3624,14 @@ def render_tab8(tab_container, show_header=True):
                                 motif_display_mode=motif_mode_s1,
                                 tf_values_are_percent=focus_values_are_percent_s1,
                                 tf_column_groups=focus_column_groups_s1,
+                                omit_static_hover=True,
+                                column_label_font_size=CONTEXT_HEATMAP_COLUMN_FONT_SIZE,
                             )
 
                             render_adaptive_heatmap(
                                 fig_faceted_s1,
                                 key="t8_faceted_s1_plot",
+                                prefer_tilesig=True,
                             )
                             summary_mat_s1 = (
                                 aggregate_matrix_by_annotation(sub_mat_s1)
@@ -3349,17 +3649,19 @@ def render_tab8(tab_container, show_header=True):
                                 else col_facs_s1
                             )
                             st.plotly_chart(
-                                generate_factor_overlap_by_group(
-                                    tf_sub_mat=summary_mat_s1,
-                                    tf_col_factors=summary_labels_s1,
-                                    selected_factors=summary_factors_s1,
-                                    row_groups=row_clusters_s1,
-                                    row_color_map=cluster_color_map_s1,
-                                    group_centers=cluster_centers_s1,
-                                    group_title="Cluster",
-                                    values_are_percent=bool(focus_scope_s1["grouped"]),
+                                apply_black_plot_text(
+                                    generate_factor_overlap_by_group(
+                                        tf_sub_mat=summary_mat_s1,
+                                        tf_col_factors=summary_labels_s1,
+                                        selected_factors=summary_factors_s1,
+                                        row_groups=row_clusters_s1,
+                                        row_color_map=cluster_color_map_s1,
+                                        group_centers=cluster_centers_s1,
+                                        group_title="Cluster",
+                                        values_are_percent=bool(focus_scope_s1["grouped"]),
+                                    )
                                 ),
-                                use_container_width=True,
+                                width="stretch",
                                 key="t8_s1_factor_group_summary",
                             )
 
@@ -3535,16 +3837,30 @@ def render_tab8(tab_container, show_header=True):
                                         f"💡 *Tip:* Check if `{target_tissues}` belongs to another annotation field rather than `{chosen_meta_col_s2}`."
                                     )
                                 else:
-                                    spec_res = run_gwas_specificity_test(
-                                        mat_filt_s2, meta_df, target_tissues, bg_mode, bg_tissues, chosen_meta_col_s2
-                                    )
-                                    ascending = order_by in ["fdr", "p_value"]
-                                    st.session_state["t8_fisher_res"] = spec_res.sort_values(by=order_by, ascending=ascending)
-                                    st.session_state["t8_target_tissues_cached"] = target_tissues
-                                    st.session_state["t8_bg_mode_cached"] = bg_mode
+                                    with UsageRun("gwas"):
+                                        fisher_started_s2 = time.perf_counter()
+                                        spec_res = run_gwas_specificity_test(
+                                            mat_filt_s2, meta_df, target_tissues, bg_mode, bg_tissues, chosen_meta_col_s2
+                                        )
+                                        spec_res = _add_supervised_significance_class(spec_res)
+                                        ascending = order_by in ["fdr", "p_value"]
+                                        st.session_state["t8_fisher_res"] = spec_res.sort_values(by=order_by, ascending=ascending)
+                                        st.session_state["t8_target_tissues_cached"] = target_tissues
+                                        st.session_state["t8_bg_mode_cached"] = bg_mode
+                                        st.session_state["t8_supervised_revision"] += 1
+                                        st.session_state["t8_supervised_order_cache"] = None
+                                        st.session_state["t8_supervised_matrix_cache"] = None
+                                        st.session_state["t8_supervised_distribution_cache"] = None
+                                        st.session_state["t8_s2_coloc_applied_config"] = None
+                                        st.session_state["t8_supervised_timings"] = {
+                                            "statistics": time.perf_counter() - fisher_started_s2,
+                                        }
 
                     if st.session_state.get("t8_fisher_res") is not None:
-                        res_df = st.session_state["t8_fisher_res"].copy()
+                        res_df = st.session_state["t8_fisher_res"]
+                        if "Significance_Class" not in res_df.columns:
+                            res_df = _add_supervised_significance_class(res_df)
+                            st.session_state["t8_fisher_res"] = res_df
                         cached_g1 = st.session_state.get("t8_target_tissues_cached", target_tissues)
                         cached_bg = st.session_state.get("t8_bg_mode_cached", bg_mode)
 
@@ -3557,16 +3873,6 @@ def render_tab8(tab_container, show_header=True):
                             f"Target Cohort: `{', '.join(cached_g1)}` | "
                             f"Background: `{cached_bg}`"
                         )
-
-                        def assign_significance_class(row):
-                            if row['fdr'] < 0.05 and row['diff_frac'] > 0:
-                                return "Significant in Target"
-                            elif row['fdr'] < 0.05 and row['diff_frac'] < 0:
-                                return "Significant in Background"
-                            else:
-                                return "Not Significant"
-
-                        res_df["Significance_Class"] = res_df.apply(assign_significance_class, axis=1)
 
                         col_met1, col_met2, col_met3, col_met4 = st.columns(4)
                         n_tot = len(res_df)
@@ -3588,21 +3894,45 @@ def render_tab8(tab_container, show_header=True):
 
                         class_order = ["Significant in Target", "Significant in Background", "Not Significant"]
                         class_colors = {
-                            "Significant in Target": "#E63946",
-                            "Significant in Background": "#1D3557",
-                            "Not Significant": "#94A3B8"
+                            "Significant in Target": SUPERVISED_TARGET_COLOR,
+                            "Significant in Background": SUPERVISED_BACKGROUND_COLOR,
+                            "Not Significant": SUPERVISED_NOT_SIGNIFICANT_COLOR,
                         }
 
-                        df_tgt_sub = res_df[res_df["Significance_Class"] == "Significant in Target"].sort_values("diff_frac",
-                                                                                                                 ascending=False)
-                        df_bg_sub = res_df[res_df["Significance_Class"] == "Significant in Background"].sort_values("diff_frac",
-                                                                                                                    ascending=True)
-                        df_ns_sub = res_df[res_df["Significance_Class"] == "Not Significant"].sort_values("fdr", ascending=True)
-
-                        ordered_super_df = pd.concat([df_tgt_sub, df_bg_sub, df_ns_sub], ignore_index=True)
-
-                        valid_loci_mask = ordered_super_df["locus"].isin(mat_filt_s2.index)
-                        ordered_super_df = ordered_super_df[valid_loci_mask].reset_index(drop=True)
+                        supervised_revision_s2 = int(st.session_state["t8_supervised_revision"])
+                        display_signature_s2 = (
+                            supervised_revision_s2,
+                            str(chosen_meta_col_s2),
+                            str(selected_factor_s2),
+                            tuple(str(value) for value in cached_g1),
+                            str(cached_bg),
+                        )
+                        order_cache_s2 = st.session_state.get("t8_supervised_order_cache")
+                        if order_cache_s2 is None or order_cache_s2.get("signature") != display_signature_s2:
+                            order_started_s2 = time.perf_counter()
+                            df_tgt_sub = res_df[
+                                res_df["Significance_Class"] == "Significant in Target"
+                            ].sort_values("diff_frac", ascending=False)
+                            df_bg_sub = res_df[
+                                res_df["Significance_Class"] == "Significant in Background"
+                            ].sort_values("diff_frac", ascending=True)
+                            df_ns_sub = res_df[
+                                res_df["Significance_Class"] == "Not Significant"
+                            ].sort_values("fdr", ascending=True)
+                            ordered_super_df = (
+                                pd.concat([df_tgt_sub, df_bg_sub, df_ns_sub], ignore_index=True)
+                                .drop_duplicates(subset=["locus"], keep="first")
+                            )
+                            valid_loci_mask = ordered_super_df["locus"].isin(mat_filt_s2.index)
+                            ordered_super_df = ordered_super_df[valid_loci_mask].reset_index(drop=True)
+                            order_cache_s2 = {
+                                "signature": display_signature_s2,
+                                "ordered_super_df": ordered_super_df,
+                                "seconds": time.perf_counter() - order_started_s2,
+                            }
+                            st.session_state["t8_supervised_order_cache"] = order_cache_s2
+                        ordered_super_df = order_cache_s2["ordered_super_df"]
+                        st.session_state["t8_supervised_timings"]["ordering"] = order_cache_s2["seconds"]
 
                         if ordered_super_df.empty:
                             st.warning(
@@ -3655,20 +3985,53 @@ def render_tab8(tab_container, show_header=True):
                             if not ordered_samples_s2:
                                 ordered_samples_s2 = list(mat_filt_s2.columns)
 
-                            ordered_bin_s2 = mat_filt_s2.reindex(index=ordered_super_loci, columns=ordered_samples_s2).fillna(0).astype(
-                                int)
-                            ordered_bin_s2_plot, super_row_positions, super_plot_columns = subset_heatmap_matrix(
-                                ordered_bin_s2,
-                                col_meta_series_s2,
-                                min_row_overlaps=int(heatmap_min_overlaps),
-                                max_rows=int(heatmap_max_rows),
-                                max_columns=int(heatmap_max_columns),
-                                column_strategy=heatmap_column_strategy,
+                            matrix_signature_s2 = display_signature_s2 + (
+                                int(heatmap_min_overlaps),
+                                int(heatmap_max_rows),
+                                int(heatmap_max_columns),
+                                str(heatmap_column_strategy),
+                                tuple(str(column) for column in ordered_samples_s2),
                             )
+                            matrix_cache_s2 = st.session_state.get("t8_supervised_matrix_cache")
+                            if matrix_cache_s2 is None or matrix_cache_s2.get("signature") != matrix_signature_s2:
+                                matrix_started_s2 = time.perf_counter()
+                                ordered_counts_s2 = binary_overlap_counts(
+                                    mat_filt_s2, ordered_samples_s2
+                                ).reindex(ordered_super_loci)
+                                ordered_bin_s2_plot, super_row_positions, super_plot_columns = subset_heatmap_matrix(
+                                    mat_filt_s2,
+                                    col_meta_series_s2,
+                                    min_row_overlaps=int(heatmap_min_overlaps),
+                                    max_rows=int(heatmap_max_rows),
+                                    max_columns=int(heatmap_max_columns),
+                                    column_strategy=heatmap_column_strategy,
+                                    row_groups=ordered_super_classes,
+                                    max_cells=CONTEXT_HEATMAP_MAX_CELLS,
+                                    row_counts=ordered_counts_s2,
+                                    ordered_columns=ordered_samples_s2,
+                                )
+                                matrix_cache_s2 = {
+                                    "signature": matrix_signature_s2,
+                                    "matrix": ordered_bin_s2_plot,
+                                    "row_positions": super_row_positions,
+                                    "columns": super_plot_columns,
+                                    "seconds": time.perf_counter() - matrix_started_s2,
+                                }
+                                st.session_state["t8_supervised_matrix_cache"] = matrix_cache_s2
+                            ordered_bin_s2_plot = matrix_cache_s2["matrix"]
+                            super_row_positions = matrix_cache_s2["row_positions"]
+                            super_plot_columns = matrix_cache_s2["columns"]
+                            st.session_state["t8_supervised_timings"]["matrix_subset"] = matrix_cache_s2["seconds"]
                             ordered_super_classes_plot = np.asarray(ordered_super_classes)[super_row_positions].tolist()
                             ordered_super_loci_plot = np.asarray(ordered_super_loci)[super_row_positions].tolist()
                             if ordered_bin_s2_plot.empty:
                                 st.warning("No loci meet the heatmap minimum-overlap threshold. Statistical results and downloads remain complete.")
+                            requested_plot_columns_s2 = min(len(ordered_samples_s2), int(heatmap_max_columns))
+                            if len(super_plot_columns) < requested_plot_columns_s2:
+                                st.info(
+                                    f"The heatmap shows {len(super_plot_columns):,} of {requested_plot_columns_s2:,} requested tracks "
+                                    "to keep the display within its memory limit. Analysis results are unchanged."
+                                )
 
                             class_to_idx = {c: i for i, c in enumerate(class_order)}
                             row_class_indices = np.array([class_to_idx[c] for c in ordered_super_classes_plot])
@@ -3687,14 +4050,18 @@ def render_tab8(tab_container, show_header=True):
                             # Add one deliberately empty display column between the
                             # target and background cohorts. The analysis matrix and
                             # downloads remain unchanged.
-                            ordered_bin_s2_display = ordered_bin_s2_plot.copy()
+                            ordered_bin_s2_display = ordered_bin_s2_plot
                             target_column_count_s2 = sum(cohort == "Target" for cohort in sample_cohorts_s2)
                             if 0 < target_column_count_s2 < len(ordered_samples_s2_plot):
+                                ordered_bin_s2_display = ordered_bin_s2_plot.copy(deep=False)
                                 gap_width_s2 = min(4, max(1, int(round(len(ordered_samples_s2_plot) * 0.01))))
                                 for gap_offset_s2 in range(gap_width_s2):
                                     gap_name_s2 = f"__Target_Background_Gap_{gap_offset_s2}__"
                                     gap_position_s2 = target_column_count_s2 + gap_offset_s2
-                                    ordered_bin_s2_display.insert(gap_position_s2, gap_name_s2, np.nan)
+                                    ordered_bin_s2_display.insert(
+                                        gap_position_s2, gap_name_s2,
+                                        np.full(len(ordered_bin_s2_display), np.nan, dtype=np.float32),
+                                    )
                                     ordered_samples_s2_plot.insert(gap_position_s2, gap_name_s2)
                                     sample_groups_s2.insert(gap_position_s2, "Gap")
                                     sample_cohorts_s2.insert(gap_position_s2, "Gap")
@@ -3735,6 +4102,8 @@ def render_tab8(tab_container, show_header=True):
                                 x=x_coords_s2,
                                 y=[chosen_meta_col_s2],
                                 colorscale=col_color_map_s2,
+                                zmin=-0.5,
+                                zmax=n_groups_s2 - 0.5,
                                 showscale=False,
                                 customdata=np.array([[ordered_samples_s2_plot[j], sample_groups_s2[j]] for j in range(n_cols_s2)]).reshape(1,
                                                                                                                                       n_cols_s2,
@@ -3747,8 +4116,10 @@ def render_tab8(tab_container, show_header=True):
                                 x=x_coords_s2,
                                 y=["Target / Background"],
                                 colorscale=[
-                                    [0.0, "#C62828"], [0.499, "#C62828"],
-                                    [0.5, "#9CA3AF"], [1.0, "#9CA3AF"],
+                                    [0.0, SUPERVISED_TARGET_COLOR],
+                                    [0.499, SUPERVISED_TARGET_COLOR],
+                                    [0.5, SUPERVISED_BACKGROUND_COLOR],
+                                    [1.0, SUPERVISED_BACKGROUND_COLOR],
                                 ],
                                 zmin=0,
                                 zmax=1,
@@ -3762,6 +4133,8 @@ def render_tab8(tab_container, show_header=True):
                                 x=["Class"],
                                 y=y_coords_s2,
                                 colorscale=class_color_map,
+                                zmin=-0.5,
+                                zmax=len(class_order) - 0.5,
                                 showscale=False,
                                 hoverinfo="text",
                                 text=[f"<b>{c}</b>" for c in ordered_super_classes_plot],
@@ -3813,46 +4186,80 @@ def render_tab8(tab_container, show_header=True):
                             for i, g_val in enumerate(unique_groups_s2):
                                 fig_super_heat.add_trace(go.Scatter(
                                     x=[None], y=[None], mode='markers',
-                                    marker=dict(size=10, symbol='square', color=group_hex_s2[i]),
+                                    marker=dict(
+                                        size=CONTEXT_HEATMAP_LEGEND_MARKER_SIZE,
+                                        symbol='square',
+                                        color=group_hex_s2[i],
+                                    ),
                                     name=g_val, legendgroup="Group",
                                     legendgrouptitle_text=chosen_meta_col_s2,
-                                    legendgrouptitle_font=dict(color="#111111", size=11),
+                                    legendgrouptitle_font=dict(
+                                        color="#111111",
+                                        size=CONTEXT_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                                    ),
                                     showlegend=True
                                 ))
 
                             for cohort_name, cohort_color in (
-                                ("Target", "#C62828"),
-                                ("Background", "#9CA3AF"),
+                                ("Target", SUPERVISED_TARGET_COLOR),
+                                ("Background", SUPERVISED_BACKGROUND_COLOR),
                             ):
                                 fig_super_heat.add_trace(go.Scatter(
                                     x=[None], y=[None], mode='markers',
-                                    marker=dict(size=10, symbol='square', color=cohort_color),
+                                    marker=dict(
+                                        size=CONTEXT_HEATMAP_LEGEND_MARKER_SIZE,
+                                        symbol='square',
+                                        color=cohort_color,
+                                    ),
                                     name=cohort_name, legendgroup="Cohort",
                                     legendgrouptitle_text="Analysis cohort",
+                                    legendgrouptitle_font=dict(
+                                        color="#111111",
+                                        size=CONTEXT_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                                    ),
                                     showlegend=True,
                                 ))
 
                             for c_name in class_order:
                                 fig_super_heat.add_trace(go.Scatter(
                                     x=[None], y=[None], mode='markers',
-                                    marker=dict(size=10, symbol='square', color=class_colors[c_name]),
+                                    marker=dict(
+                                        size=CONTEXT_HEATMAP_LEGEND_MARKER_SIZE,
+                                        symbol='square',
+                                        color=class_colors[c_name],
+                                    ),
                                     name=c_name, legendgroup="Class",
                                     legendgrouptitle_text="Statistical Class",
-                                    legendgrouptitle_font=dict(color="#111111", size=11),
+                                    legendgrouptitle_font=dict(
+                                        color="#111111",
+                                        size=CONTEXT_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                                    ),
                                     showlegend=True
                                 ))
 
                             fig_super_heat.add_trace(go.Scatter(
                                 x=[None], y=[None], mode='markers',
-                                marker=dict(size=10, symbol='square', color='#1B365D'),
+                                marker=dict(
+                                    size=CONTEXT_HEATMAP_LEGEND_MARKER_SIZE,
+                                    symbol='square',
+                                    color='#1B365D',
+                                ),
                                 name="1 (yes)", legendgroup="Overlap state",
                                 legendgrouptitle_text="Overlap state",
-                                legendgrouptitle_font=dict(color="#111111", size=11),
+                                legendgrouptitle_font=dict(
+                                    color="#111111",
+                                    size=CONTEXT_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                                ),
                                 showlegend=True
                             ))
                             fig_super_heat.add_trace(go.Scatter(
                                 x=[None], y=[None], mode='markers',
-                                marker=dict(size=10, symbol='square', color='#EAECEF', line=dict(color='#CBD5E1', width=1)),
+                                marker=dict(
+                                    size=CONTEXT_HEATMAP_LEGEND_MARKER_SIZE,
+                                    symbol='square',
+                                    color='#EAECEF',
+                                    line=dict(color='#CBD5E1', width=1),
+                                ),
                                 name="0 (no)", legendgroup="Overlap state",
                                 showlegend=True
                             ))
@@ -3870,7 +4277,10 @@ def render_tab8(tab_container, show_header=True):
                                         f"<b>Supervised Binary Landscape (Target vs. Background)</b> ({len(ordered_super_loci_plot):,} of {len(ordered_super_loci):,} Loci)<br>"
                                         f"<sup><b>Grouping Field:</b> {chosen_meta_col_s2} | <b>Target Factor:</b> {selected_factor_s2}</sup>"
                                     ),
-                                    font=dict(size=14, color="#111111")
+                                    font=dict(
+                                        size=CONTEXT_HEATMAP_TITLE_FONT_SIZE,
+                                        color="#111111",
+                                    )
                                 ),
                                 xaxis1=dict(showticklabels=False, showgrid=False, zeroline=False),
                                 xaxis2=dict(showticklabels=False, showgrid=False, zeroline=False),
@@ -3884,7 +4294,7 @@ def render_tab8(tab_container, show_header=True):
                                 yaxis4=dict(showticklabels=False, showgrid=False, zeroline=False, autorange='reversed',
                                             title=None),
                                 height=650,
-                                margin=dict(l=40, t=70, b=120, r=240),
+                                margin=dict(l=40, t=70, b=120, r=300),
                                 template="plotly_white",
                                 paper_bgcolor='white',
                                 plot_bgcolor='white',
@@ -3893,33 +4303,74 @@ def render_tab8(tab_container, show_header=True):
                                     x=1.02,
                                     yanchor="top",
                                     xanchor="left",
-                                    font=dict(size=10, color="#222222"),
+                                    font=dict(
+                                        size=CONTEXT_HEATMAP_LEGEND_FONT_SIZE,
+                                        color="#222222",
+                                    ),
                                     bgcolor="rgba(255, 255, 255, 0.95)",
                                     bordercolor="#E0E0E0",
                                     borderwidth=1
                                 )
                             )
 
-                            with st.container(height=680):
-                                render_adaptive_heatmap(
-                                    fig_super_heat,
-                                    key="t8_super_heat_fig",
-                                )
+                            # Render directly in the page flow. A fixed-height Streamlit
+                            # container adds a second vertical scrollbar around Plotly's
+                            # supervised landscape without providing useful clipping.
+                            heatmap_render_started_s2 = time.perf_counter()
+                            render_adaptive_heatmap(
+                                fig_super_heat,
+                                key="t8_super_heat_fig",
+                                prefer_tilesig=True,
+                                cache_token=("supervised-landscape-v1", matrix_signature_s2),
+                            )
+                            st.session_state["t8_supervised_timings"]["heatmap_render"] = (
+                                time.perf_counter() - heatmap_render_started_s2
+                            )
+                            timing_values_s2 = st.session_state["t8_supervised_timings"]
+                            st.caption(
+                                "Performance — cached preparation: statistics "
+                                f"{timing_values_s2.get('statistics', 0.0):.2f} s · "
+                                f"ordering: {timing_values_s2.get('ordering', 0.0):.2f} s · "
+                                f"matrix subset: {timing_values_s2.get('matrix_subset', 0.0):.2f} s · "
+                                "current heatmap render: "
+                                f"{timing_values_s2.get('heatmap_render', 0.0):.2f} s. "
+                                "Cached preparation stages are not rerun by co-localization changes."
+                            )
 
+                            figure_export_col_s2, class_export_col_s2, bed_export_col_s2 = st.columns(3)
                             render_plotly_figure_downloads(
                                 fig_super_heat,
                                 file_stem="PeakSig_Supervised_Landscape",
                                 key_prefix="t8_supervised_landscape",
                                 width=1400,
                                 height=750,
+                                container=figure_export_col_s2,
                             )
-                            st.download_button(
-                                "📋 Download Class Assignments (.CSV)",
-                                ordered_super_df[["locus", "Significance_Class", "diff_frac", "log2_or", "p_value", "fdr"]].to_csv(
-                                    index=False).encode('utf-8'),
-                                "PeakSig_Supervised_Loci_Classes.csv",
-                                "text/csv",
-                                key="t8_dl_super_csv"
+                            _render_lazy_csv_download(
+                                ordered_super_df[[
+                                    "locus", "Significance_Class", "diff_frac",
+                                    "log2_or", "p_value", "fdr",
+                                ]],
+                                cache_token=display_signature_s2,
+                                key_prefix="t8_supervised_classes",
+                                file_name="PeakSig_Supervised_Loci_Classes.csv",
+                                prepare_label="Prepare class assignments CSV",
+                                download_label="📋 Download Class Assignments (.CSV)",
+                                container=class_export_col_s2,
+                            )
+                            _render_lazy_group_bed_download(
+                                ordered_super_df[["locus", "Significance_Class"]],
+                                locus_column="locus",
+                                group_column="Significance_Class",
+                                cache_token=display_signature_s2,
+                                key_prefix="t8_supervised_group_beds",
+                                file_name="PeakSig_Supervised_Locus_Groups.zip",
+                                expected_groups=(
+                                    "Significant in Target",
+                                    "Significant in Background",
+                                    "Not Significant",
+                                ),
+                                container=bed_export_col_s2,
                             )
 
                             # VIEW 2: ACCESSIBILITY SIGNAL BOXPLOT
@@ -3947,34 +4398,61 @@ def render_tab8(tab_container, show_header=True):
                                     help="Overlay individual locus values on the distribution boxplots."
                                 )
 
-                            if selected_sec2_class == "All Loci (Combined)":
-                                active_sec2_loci = ordered_super_df["locus"]
-                            else:
-                                active_sec2_loci = ordered_super_df[ordered_super_df["Significance_Class"] == selected_sec2_class][
-                                    "locus"]
-
-                            valid_active_loci = mat_filt_s2.index.intersection(active_sec2_loci)
-                            sub_sec2_mat = mat_filt_s2.loc[valid_active_loci]
-
-                            col_annots_list_s2 = []
-                            for c in sub_sec2_mat.columns:
-                                c_clean = pd.Series([c]).astype(str).str.strip().str.replace(clean_pat, "", regex=True).iloc[0]
-                                col_annots_list_s2.append(clean_lookup_s2.get(c_clean, exact_lookup_s2.get(c, "Unannotated")))
-                            col_annots_s2 = pd.Series(col_annots_list_s2, index=sub_sec2_mat.columns)
-                            valid_annots_s2 = sorted([a for a in col_annots_s2.unique() if a not in ["nan", "None", "", "Unannotated"]])
-
-                            dist_records_sec2 = []
-                            for ann in valid_annots_s2:
-                                tracks_in_ann = col_annots_s2[col_annots_s2 == ann].index
-                                if len(tracks_in_ann) > 0:
-                                    pct_open_vals = (sub_sec2_mat[tracks_in_ann].mean(axis=1) * 100.0).values
-                                    for val in pct_open_vals:
-                                        dist_records_sec2.append({
-                                            "Annotation": ann,
-                                            "pct_open": val
-                                        })
-
-                            df_sec2_dist_plot = pd.DataFrame(dist_records_sec2)
+                            distribution_signature_s2 = display_signature_s2 + (str(selected_sec2_class),)
+                            distribution_cache_s2 = st.session_state.get("t8_supervised_distribution_cache")
+                            if (
+                                distribution_cache_s2 is None
+                                or distribution_cache_s2.get("signature") != distribution_signature_s2
+                            ):
+                                distribution_started_s2 = time.perf_counter()
+                                if selected_sec2_class == "All Loci (Combined)":
+                                    active_sec2_loci = ordered_super_df["locus"]
+                                else:
+                                    active_sec2_loci = ordered_super_df[
+                                        ordered_super_df["Significance_Class"] == selected_sec2_class
+                                    ]["locus"]
+                                valid_active_loci = mat_filt_s2.index.intersection(active_sec2_loci)
+                                sub_sec2_mat = mat_filt_s2.loc[valid_active_loci]
+                                col_annots_list_s2 = []
+                                for c in sub_sec2_mat.columns:
+                                    c_clean = pd.Series([c]).astype(str).str.strip().str.replace(
+                                        clean_pat, "", regex=True
+                                    ).iloc[0]
+                                    col_annots_list_s2.append(
+                                        clean_lookup_s2.get(c_clean, exact_lookup_s2.get(c, "Unannotated"))
+                                    )
+                                col_annots_s2 = _normalize_grouping_annotations(
+                                    col_annots_list_s2,
+                                    sub_sec2_mat.columns,
+                                )
+                                valid_annots_s2 = sorted(
+                                    [a for a in col_annots_s2.unique().tolist() if a != "Unannotated"],
+                                    key=str.casefold,
+                                )
+                                dist_records_sec2 = []
+                                for ann in valid_annots_s2:
+                                    tracks_in_ann = col_annots_s2[col_annots_s2 == ann].index
+                                    if len(tracks_in_ann) > 0:
+                                        pct_open_vals = (
+                                            sub_sec2_mat[tracks_in_ann].mean(axis=1) * 100.0
+                                        ).values
+                                        dist_records_sec2.extend(
+                                            {"Annotation": ann, "pct_open": val}
+                                            for val in pct_open_vals
+                                        )
+                                distribution_cache_s2 = {
+                                    "signature": distribution_signature_s2,
+                                    "data": pd.DataFrame(dist_records_sec2),
+                                    "locus_count": len(sub_sec2_mat),
+                                    "seconds": time.perf_counter() - distribution_started_s2,
+                                }
+                                st.session_state["t8_supervised_distribution_cache"] = distribution_cache_s2
+                            df_sec2_dist_plot = distribution_cache_s2["data"].copy()
+                            sub_sec2_locus_count = distribution_cache_s2["locus_count"]
+                            st.caption(
+                                "Distribution preparation (cached until the class or supervised "
+                                f"configuration changes): {distribution_cache_s2['seconds']:.2f} s"
+                            )
 
                             if df_sec2_dist_plot.empty:
                                 st.info(f"No active tracks found for loci in '{selected_sec2_class}'.")
@@ -4028,8 +4506,8 @@ def render_tab8(tab_container, show_header=True):
                                 fig_sec2_box.update_layout(
                                     title=dict(
                                         text=(
-                                            f"<b>{chosen_meta_col_s2} Accessibility Distribution ({selected_sec2_class})</b><br>"
-                                            f"<sup><b>Target Factor:</b> {selected_factor_s2} | Evaluated across {len(sub_sec2_mat):,} Loci</sup>"
+                                            f"<b>{chosen_meta_col_s2} Overlap Distribution ({selected_sec2_class})</b><br>"
+                                            f"<sup><b>Target Factor:</b> {selected_factor_s2} | Evaluated across {sub_sec2_locus_count:,} Loci</sup>"
                                         ),
                                         font=dict(size=14, color="#111111")
                                     ),
@@ -4051,6 +4529,7 @@ def render_tab8(tab_container, show_header=True):
                                     ),
                                     margin=dict(l=220, t=90, b=30, r=40)
                                 )
+                                fig_sec2_box = _style_context_distribution_figure(fig_sec2_box)
 
                                 render_responsive_plotly_chart(
                                     fig_sec2_box, key="t8_sec2_signal_box_fig"
@@ -4059,29 +4538,44 @@ def render_tab8(tab_container, show_header=True):
                                 sec2_distribution_stem = (
                                     f"PeakSig_{selected_sec2_class.replace(' ', '_')}_{chosen_meta_col_s2}_Dist"
                                 )
+                                distribution_figure_col_s2, distribution_csv_col_s2 = st.columns(2)
                                 render_plotly_figure_downloads(
                                     fig_sec2_box,
                                     file_stem=sec2_distribution_stem,
                                     key_prefix="t8_sec2_distribution",
                                     width=1200,
                                     height=box_h_s2 + 60,
+                                    container=distribution_figure_col_s2,
                                 )
-                                st.download_button(
-                                    "📋 Download Boxplot Data (.CSV)",
-                                    df_sec2_dist_plot.to_csv(index=False).encode('utf-8'),
-                                    f"PeakSig_{selected_sec2_class.replace(' ', '_')}_{chosen_meta_col_s2}_Dist.csv",
-                                    "text/csv",
-                                    key="t8_dl_sec2_box_csv"
+                                _render_lazy_csv_download(
+                                    df_sec2_dist_plot,
+                                    cache_token=distribution_signature_s2,
+                                    key_prefix="t8_supervised_distribution",
+                                    file_name=(
+                                        f"PeakSig_{selected_sec2_class.replace(' ', '_')}_"
+                                        f"{chosen_meta_col_s2}_Dist.csv"
+                                    ),
+                                    prepare_label="Prepare complete boxplot data CSV",
+                                    download_label="📋 Download Boxplot Data (.CSV)",
+                                    container=distribution_csv_col_s2,
                                 )
 
                             # VIEW 3: FULL RESULTS TABLE & EXPORT
                             st.divider()
                             with st.expander("📋 Statistical Records: Two-Group Contingency Table", expanded=False):
+                                statistical_records = res_df[[
+                                    'locus', 'Significance_Class', 'hits_g1', 'total_g1',
+                                    'frac_g1', 'hits_g2', 'total_g2', 'frac_g2',
+                                    'diff_frac', 'odds_ratio', 'log2_or', 'p_value', 'fdr',
+                                ]]
+                                statistical_preview = statistical_records.head(1000)
+                                if len(statistical_records) > len(statistical_preview):
+                                    st.caption(
+                                        f"Showing the first {len(statistical_preview):,} of "
+                                        f"{len(statistical_records):,} records. The download contains all rows."
+                                    )
                                 st.dataframe(
-                                    res_df[['locus', 'Significance_Class', 'hits_g1', 'total_g1', 'frac_g1', 'hits_g2',
-                                            'total_g2',
-                                            'frac_g2', 'diff_frac', 'odds_ratio', 'log2_or', 'p_value',
-                                            'fdr']].style.format({
+                                    statistical_preview.style.format({
                                         "frac_g1": "{:.1%}",
                                         "frac_g2": "{:.1%}",
                                         "diff_frac": "{:.1%}",
@@ -4090,22 +4584,21 @@ def render_tab8(tab_container, show_header=True):
                                         "p_value": "{:.2e}",
                                         "fdr": "{:.2e}"
                                     }),
-                                    use_container_width=True
+                                    width="stretch"
                                 )
 
-                                csv_spec_bytes = res_df.to_csv(index=False).encode("utf-8")
-                                st.download_button(
-                                    "📥 Download Two-Group Specificity Statistics (.CSV)",
-                                    data=csv_spec_bytes,
+                                _render_lazy_csv_download(
+                                    res_df,
+                                    cache_token=display_signature_s2,
+                                    key_prefix="t8_supervised_statistics",
                                     file_name="PeakSig_Context_TwoGroup_Specificity.csv",
-                                    mime="text/csv",
-                                    type="primary",
-                                    key="t8_dl_fisher_stats"
+                                    prepare_label="Prepare complete specificity statistics CSV",
+                                    download_label="📥 Download Two-Group Specificity Statistics (.CSV)",
                                 )
 
                             # VIEW 4: DYNAMIC MULTI-LEVEL ENRICHMENT PROFILE (3 STATISTICAL GROUPS)
                             st.divider()
-                            st.subheader("Refine factor and sample annotations")
+                            st.subheader("Statistical-group enrichment")
                             st.caption(
                                 "Evaluates epigenetic drivers and regulatory features across the 3 statistical categories "
                                 "(Significant in Target, Significant in Background, Not Significant) using 1-vs-All differential background testing."
@@ -4267,7 +4760,7 @@ def render_tab8(tab_container, show_header=True):
                                     "PeakSig_All_Context_Grouping_Tables.csv",
                                     "text/csv",
                                     key="t8_download_all_grouping_tables",
-                                    use_container_width=True,
+                                    width="stretch",
                                 )
                                 active_sec2_db_key = st.session_state.get('t8_sec2_active_db', '')
                                 active_sec2_db = active_sec2_db_key.upper()
@@ -4286,7 +4779,11 @@ def render_tab8(tab_container, show_header=True):
                                     'Factor' in sec2_res_all.columns and sec2_res_all['Factor'].notna().any()
                                 )
 
-                                col_sg1, col_sg2, col_sg3, col_sg4 = st.columns([1.5, 1.5, 1.2, 1.1])
+                                st.subheader("Refine factor and sample annotations")
+                                if has_factor_metadata_s2:
+                                    col_sg1, col_sg2, col_sg3, col_sg4 = st.columns([1.5, 1.5, 1.2, 1.1], gap="small")
+                                else:
+                                    col_sg1, col_sg4 = st.columns(2, gap="small")
 
                                 if has_factor_metadata_s2:
                                     grouping_candidates_s2 = [c for c in candidate_meta_cols if c in sec2_res_all.columns]
@@ -4364,17 +4861,6 @@ def render_tab8(tab_container, show_header=True):
                                         help="Maximum number of top-ranked factors or annotation groups to display."
                                     )
 
-                                    if global_group_s2 != "None (General Enrichment)" and global_factor_s2 == "ALL Factors":
-                                        dot_metric_s2 = st.radio(
-                                            "Dot Size Represents:",
-                                            options=["Enrichment Score", "Number of Database Tracks"],
-                                            horizontal=True,
-                                            key="t8_sec2_dot_size_metric",
-                                            help="Choose whether point size represents enrichment magnitude or group track count."
-                                        )
-                                    else:
-                                        dot_metric_s2 = "Enrichment Score"
-
                                 else:
                                     col_map_s2_t1 = {c.lower(): c for c in sec2_res_all.columns}
                                     chosen_l_s2 = 'track_name'
@@ -4398,21 +4884,18 @@ def render_tab8(tab_container, show_header=True):
                                     )
                                     global_factor_s2 = "ALL Factors"
                                     global_group_s2 = "None (General Enrichment)"
-                                    dot_metric_s2 = "Enrichment Score"
 
-                                selected_group_values_s2 = render_grouping_annotation_filter(
-                                    sec2_res_all,
-                                    key_prefix=f"t8_super_group_filter::{active_sec2_db}",
-                                    factor_value=global_factor_s2,
-                                )
                                 min_box_samples_s2 = render_minimum_boxplot_samples(
                                     key_prefix="t8_super_boxplot",
                                     container=col_sg4,
                                     database_name=active_sec2_db_key,
                                 )
-                                sec2_plot_metric, sec2_metric_col = render_boxplot_controls(
-                                    key_prefix="t8_super_boxplot",
+                                (selected_group_values_s2, sec2_plot_metric,
+                                 sec2_metric_col, dot_metric_s2) = _render_context_annotation_refinement(
+                                    sec2_res_all, factor=global_factor_s2, grouping=global_group_s2,
+                                    filter_key=f"t8_super_group_filter::{active_sec2_db}", boxplot_key="t8_super_boxplot",
                                     metric_key="t8_sec2_metric_radio",
+                                    dot_size_key="t8_sec2_dot_size_metric",
                                 )
                                 active_categories_s2 = [c for c in
                                                         ["Significant in Target", "Significant in Background", "Not Significant"] if
@@ -4798,25 +5281,27 @@ def render_tab8(tab_container, show_header=True):
                             else:
                                 enrich_factors_s2 = sorted(sec2_res_all['track_name'].dropna().astype(str).unique())
 
-                            focus_scope_s2 = render_factor_annotation_scope(
-                                sec2_res_all,
-                                key_prefix="t8_s2_factor_scope",
-                                enrichment_filter=selected_group_values_s2,
-                            )
-                            focus_results_s2 = apply_factor_annotation_scope(sec2_res_all, focus_scope_s2)
-                            if not focus_results_s2.empty:
-                                factor_field_s2 = (
-                                    "Factor" if "Factor" in focus_results_s2.columns else "track_name"
+                            with st.form("t8_s2_coloc_settings_form", clear_on_submit=False):
+                                candidate_scope_s2 = render_factor_annotation_scope(
+                                    sec2_res_all,
+                                    key_prefix="t8_s2_factor_scope",
+                                    enrichment_filter=selected_group_values_s2,
                                 )
-                                enrich_factors_s2 = sorted(
-                                    str(value)
-                                    for value in focus_results_s2[factor_field_s2].dropna().unique()
-                                    if str(value) not in ["nan", "None", "", "Unannotated"]
+                                candidate_results_s2 = apply_factor_annotation_scope(
+                                    sec2_res_all, candidate_scope_s2
                                 )
-                            col_s2_f1, col_s2_f2 = st.columns([2.5, 1.5])
-                            with col_s2_f1:
+                                if not candidate_results_s2.empty:
+                                    factor_field_s2 = (
+                                        "Factor" if "Factor" in candidate_results_s2.columns else "track_name"
+                                    )
+                                    enrich_factors_s2 = sorted(
+                                        str(value)
+                                        for value in candidate_results_s2[factor_field_s2].dropna().unique()
+                                        if str(value) not in ["nan", "None", "", "Unannotated"]
+                                    )
+
                                 ranking_results_s2 = (
-                                    focus_results_s2 if not focus_results_s2.empty else sec2_res_all
+                                    candidate_results_s2 if not candidate_results_s2.empty else sec2_res_all
                                 )
                                 effective_focus_min_s2 = int(min_samp_sec2)
                                 if not is_single_observation_reference(active_sec2_db):
@@ -4848,47 +5333,82 @@ def render_tab8(tab_container, show_header=True):
                                     st.session_state["t8_s2_focus_factors_select"] = default_focus_s2
                                     st.session_state["t8_s2_focus_default_signature"] = focus_default_signature_s2
 
-                                if focus_scope_s2["mode"] == GROUP_ONE_FACTOR:
-                                    chosen_focus_factors_s2 = [
-                                        st.selectbox(
+                                col_s2_f1, col_s2_f2 = st.columns([2.5, 1.5])
+                                with col_s2_f1:
+                                    if candidate_scope_s2["mode"] == GROUP_ONE_FACTOR:
+                                        preferred_single_s2 = default_focus_s2[0] if default_focus_s2 else (
+                                            enrich_factors_s2[0] if enrich_factors_s2 else None
+                                        )
+                                        if (
+                                            st.session_state.get("t8_s2_focus_single_factor")
+                                            not in enrich_factors_s2
+                                        ):
+                                            st.session_state["t8_s2_focus_single_factor"] = preferred_single_s2
+                                        selected_single_s2 = st.selectbox(
                                             f"Select one factor from {active_sec2_db}:",
                                             options=enrich_factors_s2,
-                                            index=(
-                                                enrich_factors_s2.index(default_focus_s2[0])
-                                                if default_focus_s2
-                                                else 0
-                                            ),
                                             key="t8_s2_focus_single_factor",
                                             help="Select one factor for annotation-grouped track or percentage display.",
                                         )
-                                    ]
-                                else:
-                                    chosen_focus_factors_s2 = st.multiselect(
-                                        f"Select Transcription Factor(s) from {active_sec2_db}:",
-                                        options=enrich_factors_s2,
-                                        default=default_focus_s2,
-                                        key="t8_s2_focus_factors_select",
-                                        select_all=False,
-                                        max_selections=10,
-                                        help="Select up to ten enriched factors for the aligned co-localization heatmap.",
-                                    )
+                                        candidate_factors_s2 = [selected_single_s2] if selected_single_s2 else []
+                                    else:
+                                        candidate_factors_s2 = st.multiselect(
+                                            f"Select Transcription Factor(s) from {active_sec2_db}:",
+                                            options=enrich_factors_s2,
+                                            key="t8_s2_focus_factors_select",
+                                            select_all=False,
+                                            max_selections=10,
+                                            help="Select up to ten enriched factors for the aligned co-localization heatmap.",
+                                        )
 
-                            with col_s2_f2:
-                                if focus_scope_s2["grouped"]:
-                                    focus_display_mode_s2 = (
-                                        "Track Overlap Rate (%)"
-                                        if focus_scope_s2["display"] == ANNOTATION_OVERLAP
-                                        else "Binary (≥1 Overlap)"
-                                    )
-                                    st.caption("The grouped-annotation display mode is selected above.")
-                                else:
-                                    focus_display_mode_s2 = st.radio(
-                                        "Aggregated TF Plot Mode:",
-                                        options=["Track Overlap Rate (%)", "Binary (≥1 Overlap)"],
-                                        index=0,
-                                        help="Show the percentage of factor tracks overlapping each locus or reduce it to binary presence.",
-                                        key="t8_s2_focus_mode_radio"
-                                    )
+                                with col_s2_f2:
+                                    if candidate_scope_s2["grouped"]:
+                                        candidate_display_mode_s2 = (
+                                            "Track Overlap Rate (%)"
+                                            if candidate_scope_s2["display"] == ANNOTATION_OVERLAP
+                                            else "Binary (≥1 Overlap)"
+                                        )
+                                        st.caption("The grouped-annotation display mode is selected above.")
+                                    else:
+                                        candidate_display_mode_s2 = st.radio(
+                                            "Aggregated TF Plot Mode:",
+                                            options=["Track Overlap Rate (%)", "Binary (≥1 Overlap)"],
+                                            index=0,
+                                            help="Show the percentage of factor tracks overlapping each locus or reduce it to binary presence.",
+                                            key="t8_s2_focus_mode_radio"
+                                        )
+
+                                apply_coloc_settings_s2 = st.form_submit_button(
+                                    "Update co-localization",
+                                    type="primary",
+                                    help="Apply these settings and rebuild only the co-localization outputs below.",
+                                )
+
+                            applied_coloc_s2 = st.session_state.get("t8_s2_coloc_applied_config")
+                            if (
+                                not isinstance(applied_coloc_s2, dict)
+                                or applied_coloc_s2.get("database") != str(active_sec2_db)
+                                or apply_coloc_settings_s2
+                            ):
+                                applied_coloc_s2 = {
+                                    "database": str(active_sec2_db),
+                                    "scope": candidate_scope_s2,
+                                    "factors": list(candidate_factors_s2),
+                                    "display_mode": str(candidate_display_mode_s2),
+                                }
+                                st.session_state["t8_s2_coloc_applied_config"] = applied_coloc_s2
+
+                            focus_scope_s2 = applied_coloc_s2["scope"]
+                            chosen_focus_factors_s2 = [
+                                factor for factor in applied_coloc_s2.get("factors", [])
+                                if factor in enrich_factors_s2
+                            ]
+                            focus_display_mode_s2 = applied_coloc_s2["display_mode"]
+                            st.caption(
+                                "Applied co-localization settings: "
+                                f"{len(chosen_focus_factors_s2)} factor(s). Change the controls and click "
+                                "**Update co-localization** to rebuild this section."
+                            )
 
                             if chosen_focus_factors_s2:
                                 # Reuse the exact display-filtered row subset and order from
@@ -4900,6 +5420,7 @@ def render_tab8(tab_container, show_header=True):
                                     list(ordered_super_loci_tuple), key_prefix="t8_s2_motif"
                                 )
 
+                                coloc_query_started_s2 = time.perf_counter()
                                 with st.spinner(
                                         f"Querying {len(chosen_focus_factors_s2)} TF overlaps from {active_sec2_db}..."):
                                     sub_mat_s2, col_facs_s2 = get_external_factor_matrix(
@@ -4915,6 +5436,7 @@ def render_tab8(tab_container, show_header=True):
                                         ),
                                         grouped_display=str(focus_scope_s2["display"] or ""),
                                     )
+                                coloc_query_seconds_s2 = time.perf_counter() - coloc_query_started_s2
 
                                 displayed_focus_s2 = (
                                     list(sub_mat_s2.columns)
@@ -4932,9 +5454,9 @@ def render_tab8(tab_container, show_header=True):
                                 class_order_s2 = ["Significant in Target", "Significant in Background",
                                                   "Not Significant"]
                                 class_colors_s2 = {
-                                    "Significant in Target": "#E63946",
-                                    "Significant in Background": "#1D3557",
-                                    "Not Significant": "#94A3B8"
+                                    "Significant in Target": SUPERVISED_TARGET_COLOR,
+                                    "Significant in Background": SUPERVISED_BACKGROUND_COLOR,
+                                    "Not Significant": SUPERVISED_NOT_SIGNIFICANT_COLOR,
                                 }
                                 class_to_idx_s2 = {c: i for i, c in enumerate(class_order_s2)}
 
@@ -4992,12 +5514,34 @@ def render_tab8(tab_container, show_header=True):
                                     motif_display_mode=motif_mode_s2,
                                     tf_values_are_percent=focus_values_are_percent_s2,
                                     tf_column_groups=focus_column_groups_s2,
+                                    column_label_font_size=CONTEXT_HEATMAP_COLUMN_FONT_SIZE,
+                                    omit_static_hover=True,
                                 )
 
+                                motif_signature_s2 = (
+                                    str(motif_mode_s2),
+                                    None if motif_mat_s2 is None else (
+                                        tuple(motif_mat_s2.shape),
+                                        tuple(str(column) for column in motif_mat_s2.columns),
+                                        float(np.nansum(np.asarray(motif_mat_s2, dtype=float))),
+                                    ),
+                                )
+                                coloc_signature_s2 = (
+                                    matrix_signature_s2,
+                                    str(active_sec2_db),
+                                    scope_signature(focus_scope_s2),
+                                    tuple(chosen_focus_factors_s2),
+                                    str(focus_display_mode_s2),
+                                    motif_signature_s2,
+                                )
+                                coloc_render_started_s2 = time.perf_counter()
                                 render_adaptive_heatmap(
                                     fig_faceted_s2,
                                     key="t8_faceted_s2_plot",
+                                    prefer_tilesig=True,
+                                    cache_token=("supervised-colocalization-v1", coloc_signature_s2),
                                 )
+                                coloc_render_seconds_s2 = time.perf_counter() - coloc_render_started_s2
                                 summary_mat_s2 = (
                                     aggregate_matrix_by_annotation(sub_mat_s2)
                                     if focus_scope_s2["grouped"]
@@ -5014,18 +5558,25 @@ def render_tab8(tab_container, show_header=True):
                                     else col_facs_s2
                                 )
                                 st.plotly_chart(
-                                    generate_factor_overlap_by_group(
-                                        tf_sub_mat=summary_mat_s2,
-                                        tf_col_factors=summary_labels_s2,
-                                        selected_factors=summary_factors_s2,
-                                        row_groups=row_class_arr_s2.tolist(),
-                                        row_color_map=class_color_map_s2,
-                                        group_centers=sec2_centers,
-                                        group_title="Statistical class",
-                                        values_are_percent=bool(focus_scope_s2["grouped"]),
+                                    apply_black_plot_text(
+                                        generate_factor_overlap_by_group(
+                                            tf_sub_mat=summary_mat_s2,
+                                            tf_col_factors=summary_labels_s2,
+                                            selected_factors=summary_factors_s2,
+                                            row_groups=row_class_arr_s2.tolist(),
+                                            row_color_map=class_color_map_s2,
+                                            group_centers=sec2_centers,
+                                            group_title="Statistical class",
+                                            values_are_percent=bool(focus_scope_s2["grouped"]),
+                                        )
                                     ),
-                                    use_container_width=True,
+                                    width="stretch",
                                     key="t8_s2_factor_group_summary",
+                                )
+                                st.caption(
+                                    "Performance — current co-localization query/cache retrieval: "
+                                    f"{coloc_query_seconds_s2:.2f} s · current heatmap render: "
+                                    f"{coloc_render_seconds_s2:.2f} s"
                                 )
                         else:
                             st.info("Run 3-Group Marker Discovery above first to evaluate candidate driver factors.")
@@ -5053,7 +5604,7 @@ def render_tab8(tab_container, show_header=True):
                                 file_name="PeakSig_context_statistical_group_enrichment.csv",
                                 mime="text/csv",
                                 key="t8_download_statistical_enrichment_table",
-                                use_container_width=True,
+                                width="stretch",
                                 help="Download the complete displayed statistical-group enrichment table.",
                             )
                             st.dataframe(
@@ -5061,6 +5612,6 @@ def render_tab8(tab_container, show_header=True):
                                     enrichment_display_formatters(statistical_display_table),
                                     na_rep="-",
                                 ),
-                                use_container_width=True,
+                                width="stretch",
                                 hide_index=True,
                             )

@@ -15,7 +15,7 @@ import pandas as pd
 
 from .config import EngineConfig
 from .exceptions import ConfigurationError, EngineExecutionError, OutputSchemaError
-from .validation import BedValidationReport, validate_bed_bytes
+from .validation import BedValidationReport, normalize_bed_chromosome_prefix, validate_bed_bytes
 
 
 ENRICHMENT_COLUMNS = {
@@ -102,6 +102,7 @@ class PeakSigEngine:
     def enrichment(self, database: str | Path, bed_bytes: bytes) -> EnrichmentResult:
         binary = self._require_file(self.config.binary, "PeakSig enrichment executable", executable=True)
         db_path = self._require_file(Path(database), "PeakSig database")
+        bed_bytes, _ = normalize_bed_chromosome_prefix(bed_bytes)
         validation = validate_bed_bytes(
             bed_bytes, max_bytes=self.config.max_upload_bytes, max_intervals=self.config.max_intervals
         )
@@ -132,6 +133,7 @@ class PeakSigEngine:
     ) -> MatrixResult:
         binary = self._require_file(self.config.matrix_binary, "PeakSig matrix executable", executable=True)
         db_path = self._require_file(Path(database), "PeakSig database")
+        bed_bytes, _ = normalize_bed_chromosome_prefix(bed_bytes)
         validation = validate_bed_bytes(
             bed_bytes, max_bytes=self.config.max_upload_bytes, max_intervals=self.config.max_intervals
         )

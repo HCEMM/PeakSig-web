@@ -20,7 +20,8 @@ from peaksig.colocalization_scope import (
     render_factor_annotation_scope,
     scope_signature,
 )
-from peaksig.heatmap_rendering import render_adaptive_heatmap
+from peaksig.heatmap_rendering import STATIC_HEATMAP_CELL_THRESHOLD, render_adaptive_heatmap
+from peaksig.plot_styling import apply_black_plot_text
 from peaksig.ui_shell import render_plotly_figure_downloads
 from views.motif_analysis import render_focused_motif_overlay
 from views.tab8_gwas import (
@@ -168,6 +169,8 @@ def render_cluster_focused_validation(
     continuous_source: bool = False,
     continuous_ceiling: float | None = None,
     enrichment_group_filter: dict[str, object] | None = None,
+    column_label_font_size: int | None = None,
+    tilesig_row_limit: int | None = None,
 ) -> None:
     """Render a focused factor/motif landscape aligned to clustered input peaks."""
     st.divider()
@@ -360,10 +363,14 @@ def render_cluster_focused_validation(
         tf_values_are_percent=values_are_percent,
         tf_column_groups=factor_column_groups,
         show_tf_top_annotation=bool(annotation_scope["grouped"]),
+        column_label_font_size=column_label_font_size,
+        omit_static_hover=tilesig_row_limit is not None,
     )
     render_adaptive_heatmap(
         figure,
         key=f"{key_prefix}_landscape",
+        prefer_tilesig=tilesig_row_limit is not None,
+        threshold=0 if tilesig_row_limit is not None and len(ordered_loci) > tilesig_row_limit else STATIC_HEATMAP_CELL_THRESHOLD,
     )
     render_plotly_figure_downloads(
         figure,
@@ -397,15 +404,21 @@ def render_cluster_focused_validation(
         group_title=cluster_label,
         values_are_percent=bool(annotation_scope["grouped"]),
     )
-    st.plotly_chart(summary_figure, width="stretch", key=f"{key_prefix}_factor_summary")
+    st.plotly_chart(
+        apply_black_plot_text(summary_figure),
+        width="stretch",
+        key=f"{key_prefix}_factor_summary",
+    )
+    summary_figure_export_col, matrix_export_col = st.columns(2)
     render_plotly_figure_downloads(
         summary_figure,
         file_stem=f"PeakSig_{key_prefix}_factor_overlap_summary",
         key_prefix=f"{key_prefix}_summary_download",
         width=1200,
         height=700,
+        container=summary_figure_export_col,
     )
-    st.download_button(
+    matrix_export_col.download_button(
         "📥 Download focused factor overlap matrix",
         factor_matrix.to_csv().encode("utf-8"),
         file_name=f"PeakSig_{key_prefix}_focused_factor_matrix.csv",

@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_TOOL_ROOT = PACKAGE_ROOT.parent / "peaksig_tool"
+DEFAULT_TOOL_ROOT = Path(os.environ.get("PEAKSIG_TOOL_DIR", PACKAGE_ROOT.parent / "peaksig_tool")).expanduser()
 
 
 def _env_path(name: str, default: Path) -> Path:

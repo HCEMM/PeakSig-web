@@ -1,7 +1,7 @@
 # ===================================
 # --- IMPORTS & ENVIRONMENT SETUP ---
 # ===================================
-import io
+import csv
 import time
 import subprocess
 import numpy as np
@@ -12,6 +12,7 @@ from scipy.stats import fisher_exact
 
 from config import database_defaults, database_id, db_config
 from peaksig.ui_databases import render_database_selector
+from peaksig.usage_metrics import UsageRun
 from utils import (
     build_enrichment_output,
     run_peaksig,
@@ -47,6 +48,46 @@ from peaksig.example_workflows import (
 )
 
 
+def _read_gene_symbols(pasted, upload, label):
+    """Combine explicitly supplied symbols without losing the first row of a plain list."""
+    symbols = set(clean_gene_list(pasted))
+    if upload is None:
+        return symbols
+    try:
+        content = upload.getvalue().decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} gene file must be UTF-8 text.") from exc
+    lines = [line for line in content.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if not lines:
+        return symbols
+    rows = csv.reader(lines, delimiter="\t" if "\t" in lines[0] else ",")
+    first = next(rows)
+    header_names = {"symbol", "gene", "genes", "gene symbol", "hugo symbol", "hugo gene symbol"}
+    symbol_column = next(
+        (i for i, value in enumerate(first) if value.strip().lower().replace("_", " ") in header_names),
+        None,
+    )
+    if symbol_column is None:
+        symbol_column = 0
+        symbols.update(clean_gene_list(first[0]))
+    for row in rows:
+        if len(row) > symbol_column:
+            symbols.update(clean_gene_list(row[symbol_column]))
+    return symbols
+
+
+def _gene_regions_bed(gene_index, symbols, mode, up_bp, down_bp):
+    rows = []
+    for sym in symbols:
+        gene = gene_index[sym]
+        start, end = gene["start"], gene["end"]
+        if mode == "Promoter Only (TSS)":
+            start = end = start if gene["strand"] == "+" else end
+        left, right = (up_bp, down_bp) if gene["strand"] == "+" else (down_bp, up_bp)
+        rows.append((gene["chrom"], max(0, start - left), end + right, sym))
+    return "".join(f"{chrom}\t{start}\t{end}\t{sym}\n" for chrom, start, end, sym in sorted(rows))
+
+
 # =========================================================================
 # --- TAB 5: TARGET LOCI ENRICHMENT & GENE FILTERING ---
 # =========================================================================
@@ -58,24 +99,24 @@ def render_tab5(tab_container, show_header=True):
                 "Convert a gene list into genomic regions and compare those regions with epigenetic references."
             )
 
-        if 't5_uploader_counter' not in st.session_state:
-            st.session_state['t5_uploader_counter'] = 0
-        gene_upload_key_t5 = f"t5_gene_file_{st.session_state['t5_uploader_counter']}"
+        upload_counter = st.session_state.setdefault("t5_uploader_counter", 0)
+        gene_upload_key_t5 = f"t5_gene_file_{upload_counter}"
+        background_upload_key_t5 = f"t5_background_file_{upload_counter}"
+        upload_store = st.session_state.setdefault(WORKFLOW_UPLOAD_STORE_KEY, {})
 
         def reset_gene_centric_analysis():
-            next_counter = int(st.session_state.get('t5_uploader_counter', 0)) + 1
-            upload_store = st.session_state.get(WORKFLOW_UPLOAD_STORE_KEY, {})
             upload_store.pop(gene_upload_key_t5, None)
+            upload_store.pop(background_upload_key_t5, None)
             for state_key in list(st.session_state):
                 if state_key.startswith('t5_') or state_key.startswith(('btn_run_t5_', 'dl_t5_')):
                     st.session_state.pop(state_key, None)
-            st.session_state['t5_uploader_counter'] = next_counter
+            st.session_state['t5_uploader_counter'] = upload_counter + 1
             st.session_state['tab5_executed'] = False
             if 'download_archive' in st.session_state and 'tab5' in st.session_state['download_archive']:
                 st.session_state['download_archive']['tab5'] = {"table": None, "plot": None}
 
         # --- 1. TARGET INPUT & REFERENCE SETTINGS ---
-        input_col, reference_col = st.columns(2, vertical_alignment="top")
+        input_col, reference_col = st.columns([2, 1], vertical_alignment="top")
         with input_col:
             with st.container(border=True):
                 gene_title_col, example_col, download_col = st.columns(
@@ -92,6 +133,8 @@ def render_tab5(tab_container, show_header=True):
                         "description_key": "t5_example_id",
                         "state_values": {
                             "t5_gene_text": example_text("gene_ne50"),
+                            "t5_background_text": "",
+                            "t5_uploader_counter": upload_counter + 1,
                             "t5_db_choice_context": "All",
                             "t5_db_choice_assay": "All",
                             "t5_db_choice": "ENCODE Histone",
@@ -102,6 +145,7 @@ def render_tab5(tab_container, show_header=True):
                         },
                         "clear_keys": ("t5_res",),
                         "clear_prefixes": ("t5_factor::", "t5_group::"),
+                        "clear_upload_keys": (gene_upload_key_t5, background_upload_key_t5),
                         "pending_keys": ("t5_example_pending_run",),
                         "highlight_keys": (
                             "t5_gene_text",
@@ -115,31 +159,54 @@ def render_tab5(tab_container, show_header=True):
                 )
                 with download_col:
                     render_example_download("gene_ne50")
-                paste_tab, upload_tab = st.tabs(["Paste gene symbols", "Upload a gene list"])
-                with paste_tab:
-                    gene_input = st.text_area(
-                        "Paste Gene List",
-                        height=110,
-                        key="t5_gene_text",
-                        placeholder="One gene symbol per line, or comma-separated",
-                        help="Enter gene symbols separated by lines or commas. PeakSig converts them into genomic regions before enrichment.",
-                    )
-                with upload_tab:
-                    gene_file = persistent_file_uploader(
-                        "Upload Target Gene List",
-                        type=["txt", "csv"],
-                        key=gene_upload_key_t5,
-                    )
-
-                cleaned_genes = clean_gene_list(gene_input) if gene_input else []
-                if cleaned_genes:
-                    st.success(f"✅ Recognized **{len(cleaned_genes)}** unique genes.")
-                    st.caption(
-                        f"**Recognized:** {', '.join(cleaned_genes[:20])}"
-                        f"{'...' if len(cleaned_genes) > 20 else ''}"
-                    )
-                elif gene_input:
-                    st.error("No valid gene symbols detected.")
+                target_col, background_col = st.columns(2, vertical_alignment="top")
+                with target_col:
+                    st.markdown("**Target genes**")
+                    paste_tab, upload_tab = st.tabs(["Paste gene symbols", "Upload a gene list"])
+                    with paste_tab:
+                        gene_input = st.text_area(
+                            "Paste Target Gene List",
+                            height=110,
+                            key="t5_gene_text",
+                            placeholder="One gene symbol per line, or comma-separated",
+                        )
+                    with upload_tab:
+                        gene_file = persistent_file_uploader(
+                            "Upload Target Gene List",
+                            type=["txt", "csv", "tsv"],
+                            key=gene_upload_key_t5,
+                            on_change=upload_store.pop,
+                            args=(gene_upload_key_t5, None),
+                        )
+                    cleaned_genes = clean_gene_list(gene_input)
+                    if cleaned_genes:
+                        st.caption(f"{len(cleaned_genes):,} unique target symbols entered.")
+                with background_col:
+                    st.markdown("**Background genes (optional)**")
+                    paste_bg_tab, upload_bg_tab = st.tabs(["Paste gene symbols", "Upload a gene list"])
+                    with paste_bg_tab:
+                        background_input = st.text_area(
+                            "Paste Background Gene List",
+                            height=110,
+                            key="t5_background_text",
+                            placeholder="One gene symbol per line, or comma-separated",
+                        )
+                    with upload_bg_tab:
+                        background_file = persistent_file_uploader(
+                            "Upload Background Gene List",
+                            type=["txt", "csv", "tsv"],
+                            key=background_upload_key_t5,
+                            on_change=upload_store.pop,
+                            args=(background_upload_key_t5, None),
+                        )
+                        if background_file is not None and st.session_state.get(background_upload_key_t5) is None:
+                            st.button(
+                                "Remove restored background file",
+                                key="btn_t5_remove_background_upload",
+                                on_click=upload_store.pop,
+                                args=(background_upload_key_t5, None),
+                            )
+                    st.caption("Leave blank to use all other GENCODE genes.")
 
                 with st.expander("BED Generation", expanded=False):
                     bed_col1, bed_col2, bed_col3 = st.columns(3)
@@ -157,17 +224,13 @@ def render_tab5(tab_container, show_header=True):
                         "Downstream (bp)", value=500, step=100, key="t5_down_bp",
                         help="Number of bases to include downstream of the TSS or gene boundary."
                     )
-                # The complement of the submitted genes is used internally as
-                # a fixed genomic background. It is intentionally not exposed
-                # as a user-tunable workflow option.
-                bg_strategy = "All other genes"
                 run_col_t5, reset_col_t5 = st.columns(2)
                 submit_enrichment_t5 = run_col_t5.button(
                     "🚀 Run Analysis",
                     key="btn_run_t5_enrich",
                     type="primary",
                     width="stretch",
-                    help="Generate target BED regions and run PeakSig enrichment in one step.",
+                    help="Generate target and background BED regions and run PeakSig enrichment in one step.",
                 )
                 reset_col_t5.button(
                     "🗑️ Reset",
@@ -193,91 +256,107 @@ def render_tab5(tab_container, show_header=True):
 
         # Coordinate generation and enrichment run as one action.
         generation_ready_t5 = False
-        run_enrichment_t5 = submit_enrichment_t5 or st.session_state.pop(
-            "t5_example_pending_run", False
-        )
+        usage_run_t5 = None
+        run_enrichment_t5 = st.session_state.pop("t5_example_pending_run", False) or submit_enrichment_t5
         if run_enrichment_t5:
             st.session_state['t5_beds_ready'] = False
             st.session_state['tab5_executed'] = False
-            st.session_state.pop('t5_res', None)
+            for key in ("t5_res", "t5_target_data", "t5_bg_data", "t5_gene_set_summary"):
+                st.session_state.pop(key, None)
+            pbar_gen = None
             try:
-                target_symbols = set()
-
-                if gene_input.strip():
-                    target_symbols.update(clean_gene_list(gene_input))
-                if gene_file:
-                    content = gene_file.read().decode("utf-8")
-                    try:
-                        gene_df = pd.read_csv(io.StringIO(content), sep=None, engine='python')
-                        col = 'Symbol' if 'Symbol' in gene_df.columns else gene_df.columns[0]
-                        target_symbols.update(gene_df[col].dropna().astype(str).str.strip().str.upper())
-                    except Exception:
-                        target_symbols.update(clean_gene_list(content))
-
+                target_symbols = _read_gene_symbols(gene_input, gene_file, "Target")
+                custom_background = bool(background_input.strip() or background_file is not None)
+                background_symbols = _read_gene_symbols(background_input, background_file, "Background")
                 if not target_symbols:
-                    st.warning("⚠️ Please provide target genes to initiate the pipeline.")
+                    st.warning("Please provide target genes to run the analysis.")
+                elif custom_background and not background_symbols:
+                    st.error("The custom background contains no gene symbols. Enter a list or clear the background to use the default.")
                 else:
+                    usage_run_t5 = UsageRun("gene_centric")
                     pbar_gen = st.progress(0, text="Fetching gene coordinates from GENCODE database...")
-                    target_coords, bg_pool_coords = [], []
-
                     gene_idx = get_gtf_gene_index()
-
-                    if gene_idx:
-                        pbar_gen.progress(40, text="Resolving target loci boundaries...")
-                        for sym, data in gene_idx.items():
-                            c, s, e, strand = data['chrom'], data['start'], data['end'], data['strand']
-                            if mode == "Promoter Only (TSS)":
-                                p_start, p_end = (max(0, s - up_bp), s + down_bp) if strand == '+' else (max(0, e - down_bp), e + up_bp)
-                            else:
-                                p_start, p_end = (max(0, s - up_bp), e + down_bp) if strand == '+' else (max(0, s - down_bp), e + up_bp)
-
-                            row = [c, p_start, p_end, sym]
-                            if sym in target_symbols:
-                                target_coords.append(row)
-                            else:
-                                bg_pool_coords.append(row)
-                    else:
-                        pbar_gen.empty()
-                        st.error(
-                            "🚨 The bundled GENCODE gene-coordinate index is unavailable. "
+                    if not gene_idx:
+                        raise ValueError(
+                            "The bundled GENCODE gene-coordinate index is unavailable. "
                             "Run `scripts/check_installation.py` to validate this PeakSig copy."
                         )
-                        return
+                    pbar_gen.progress(40, text="Resolving target and background loci...")
+                    matched_target = target_symbols & gene_idx.keys()
+                    if not matched_target:
+                        raise ValueError("None of the provided target genes matched GENCODE.")
+                    if len(matched_target) != len(target_symbols):
+                        st.warning(f"{len(target_symbols) - len(matched_target):,} target symbols did not match GENCODE.")
 
-                    if not target_coords:
-                        st.error("🚨 None of the provided genes matched the GENCODE database.")
+                    if custom_background:
+                        matched_background = background_symbols & gene_idx.keys()
+                        unmatched_count = len(background_symbols) - len(matched_background)
+                        shared_count = len(matched_background & matched_target)
+                        if unmatched_count:
+                            st.warning(f"Background symbols not found in GENCODE: {unmatched_count:,}.")
+                        if shared_count:
+                            st.warning(f"Target genes excluded from the custom background: {shared_count:,}.")
+                        matched_background -= matched_target
+                        if not matched_background:
+                            raise ValueError(
+                                "No usable genes remain in the custom background. Provide GENCODE gene "
+                                "symbols that are not in the target list, or clear the background to use the default."
+                            )
                     else:
-                        pbar_gen.progress(75, text="Compiling BED matrices...")
+                        matched_background = gene_idx.keys() - matched_target
+                        if not matched_background:
+                            raise ValueError("No GENCODE genes remain outside the target list for the default background.")
 
-                        t_df = pd.DataFrame(target_coords).drop_duplicates(subset=[3]).sort_values([0, 1])
-                        bg_df = pd.DataFrame(bg_pool_coords).drop_duplicates(subset=[3])
-
-                        bg_df = bg_df.sort_values([0, 1])
-
-                        st.session_state['t5_target_data'] = t_df.to_csv(sep='\t', index=False, header=False)
-                        st.session_state['t5_bg_data'] = bg_df.to_csv(sep='\t', index=False, header=False)
-                        st.session_state['t5_beds_ready'] = True
-                        generation_ready_t5 = True
-
-                        pbar_gen.progress(100, text="Preparing enrichment analysis...")
-                        pbar_gen.empty()
-
+                    pbar_gen.progress(75, text="Building target and background BED files...")
+                    target_bed = _gene_regions_bed(gene_idx, matched_target, mode, up_bp, down_bp)
+                    background_bed = _gene_regions_bed(gene_idx, matched_background, mode, up_bp, down_bp)
+                    background_label = "supplied list" if custom_background else "all other GENCODE genes"
+                    st.session_state['t5_target_data'] = target_bed
+                    st.session_state['t5_bg_data'] = background_bed
+                    st.session_state['t5_gene_set_summary'] = (
+                        f"Target: {len(matched_target):,} genes · "
+                        f"Background: {len(matched_background):,} genes ({background_label})"
+                    )
+                    st.session_state['t5_beds_ready'] = True
+                    generation_ready_t5 = True
+            except ValueError as e:
+                if usage_run_t5 is not None:
+                    usage_run_t5.fail(e)
+                st.error(str(e))
             except Exception as e:
+                if usage_run_t5 is not None:
+                    usage_run_t5.fail(e)
                 st.error(f"Generation Error: {e}")
+            finally:
+                if pbar_gen is not None:
+                    pbar_gen.empty()
 
         # Immediately show download buttons if BEDs are ready in memory
         if st.session_state.get('t5_beds_ready'):
+            if summary := st.session_state.get('t5_gene_set_summary'):
+                bed_download_host_t5.caption(summary)
+            target_download, bg_download = bed_download_host_t5.columns(2)
             if st.session_state.get('t5_target_data'):
-                bed_download_host_t5.download_button(
+                target_download.download_button(
                     "💾 Download Generated Target BED",
                     st.session_state['t5_target_data'],
                     "target_regions.bed",
-                    key="dl_t5_target"
+                    key="dl_t5_target",
+                    on_click="ignore",
+                )
+            if st.session_state.get('t5_bg_data'):
+                bg_download.download_button(
+                    "💾 Download Generated Background BED",
+                    st.session_state['t5_bg_data'],
+                    "background_regions.bed",
+                    key="dl_t5_background",
+                    on_click="ignore",
                 )
 
         # Continue directly into PeakSig after successful BED generation.
-        if run_enrichment_t5 and generation_ready_t5:
+        if generation_ready_t5 and usage_run_t5 is not None:
             if not st.session_state.get('t5_beds_ready') or not st.session_state.get('t5_target_data'):
+                usage_run_t5.finish(succeeded=False)
                 st.error("🚨 Please generate the BED files using the button above before running the analysis!")
             else:
                 try:
@@ -326,6 +405,7 @@ def render_tab5(tab_container, show_header=True):
                     if df5.empty:
                         pbar_run.empty()
                         st.warning("No reference tracks passed the selected collection filters.")
+                        usage_run_t5.finish(succeeded=True)
                         return
 
                     def fast_fisher(a_h, b_h, n_a, n_b):
@@ -360,10 +440,13 @@ def render_tab5(tab_container, show_header=True):
 
                     pbar_run.progress(100, text="Finalizing results...")
                     pbar_run.empty()
+                    usage_run_t5.finish(succeeded=True)
 
                 except subprocess.CalledProcessError as e:
+                    usage_run_t5.fail(e)
                     st.error(f"🚨 Rust Backend Crashed!\n\n**Error Code:** {e.returncode}\n**Details:** {e.stderr}")
                 except Exception as e:
+                    usage_run_t5.fail(e)
                     st.error(f"UI/Python Error: {e}")
 
         # --- 4. RESULTS DISPLAY ---
@@ -729,7 +812,7 @@ def render_tab5(tab_container, show_header=True):
                     "PeakSig_Gene_Filtering_Complete_Table.csv",
                     "text/csv",
                     key="t5_download_complete_table",
-                    use_container_width=True,
+                    width="stretch",
                 )
 
                 table_columns_t5 = [
@@ -762,7 +845,7 @@ def render_tab5(tab_container, show_header=True):
                         'Density_A (%)': '{:.2f}%',
                         'Density_B (%)': '{:.2f}%',
                     }),
-                    use_container_width=True,
+                    width="stretch",
                 )
 
             except Exception as e:

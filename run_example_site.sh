@@ -12,9 +12,9 @@ export PEAKSIG_MATRIX_BINARY="${PEAKSIG_MATRIX_BINARY:-${tool_dir}/target/releas
 export PEAKSIG_DB_DIR="${db_dir}"
 export PEAKSIG_DB_REGISTRY="${PEAKSIG_DB_REGISTRY:-${db_dir}/database_registry.json}"
 export PEAKSIG_MAX_THREADS="${PEAKSIG_MAX_THREADS:-8}"
-export MPLCONFIGDIR="${cache_root}/matplotlib"
-export XDG_CACHE_HOME="${cache_root}/xdg"
-export NUMBA_CACHE_DIR="${cache_root}/numba"
+export MPLCONFIGDIR="${MPLCONFIGDIR:-${cache_root}/matplotlib}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${cache_root}/xdg}"
+export NUMBA_CACHE_DIR="${NUMBA_CACHE_DIR:-${cache_root}/numba}"
 mkdir -p "${MPLCONFIGDIR}" "${XDG_CACHE_HOME}" "${NUMBA_CACHE_DIR}"
 
 if [[ ! -x "${app_dir}/.venv/bin/python" ]]; then
@@ -23,4 +23,5 @@ if [[ ! -x "${app_dir}/.venv/bin/python" ]]; then
 fi
 
 "${app_dir}/.venv/bin/python" "${app_dir}/scripts/check_example_installation.py"
-exec "${app_dir}/.venv/bin/python" -m streamlit run "${app_dir}/app_v1.py"
+cd "${app_dir}"
+exec "${app_dir}/.venv/bin/python" -m streamlit run "${app_dir}/app_v1.py" "$@"

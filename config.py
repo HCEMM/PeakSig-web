@@ -2,7 +2,8 @@
 
 ``databases/database_registry.json`` is the authoritative application manifest.
 Paths are resolved relative to the active database directory, which can be
-replaced with ``PEAKSIG_DB_DIR`` (for example, the production RAM disk).
+replaced with ``PEAKSIG_DB_DIR``. ``PEAKSIG_BEDXP2_DIR`` can point just the
+BEDXP2 indexes at a separate directory, such as a RAM disk.
 """
 
 from __future__ import annotations
@@ -68,6 +69,15 @@ def _resolve_database_path(value: str | os.PathLike[str]) -> str:
     return str((path if path.is_absolute() else DB_BASE_PATH / path).resolve())
 
 
+def _resolve_bedxp2_path(value: str | os.PathLike[str]) -> str:
+    directory = os.environ.get("PEAKSIG_BEDXP2_DIR")
+    if directory:
+        candidate = Path(directory).expanduser() / Path(value).name
+        if candidate.is_file():
+            return str(candidate.resolve())
+    return _resolve_database_path(value)
+
+
 def _build_database_config() -> dict[str, dict[str, Any]]:
     config: dict[str, dict[str, Any]] = {}
     seen_ids: set[str] = set()
@@ -89,7 +99,7 @@ def _build_database_config() -> dict[str, dict[str, Any]]:
             if not entry.get(required):
                 raise ValueError(f"Database {database_id_value!r} is missing {required!r}")
 
-        entry["path"] = _resolve_database_path(entry["bedxp2"])
+        entry["path"] = _resolve_bedxp2_path(entry["bedxp2"])
         entry["metadata"] = _resolve_database_path(entry["metadata"])
         entry["annotation"] = _resolve_database_path(entry["annotation"])
         entry["tracks"] = _resolve_database_path(entry["tracks"])

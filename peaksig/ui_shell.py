@@ -10,12 +10,15 @@ import shutil
 import threading
 import time
 import zipfile
+from html import escape
 from pathlib import Path
 
 import plotly.express as px
 import streamlit as st
 
 from config import database_defaults, database_id
+from peaksig.plot_styling import apply_black_plot_text
+from peaksig.validation import normalize_bed_chromosome_prefix
 
 WORKFLOW_ROUTE_KEY = "_peaksig_workflow_route"
 WORKFLOW_STATE_STORE_KEY = "_peaksig_workflow_states"
@@ -26,7 +29,18 @@ PLOTTING_METRIC_OPTIONS = ("GIGGLE Score", "Log2 Odds Ratio")
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 PEAKSIG_LOGO = APP_ROOT / "assets" / "branding" / "peaksig-logo-full.svg"
-COOKIE_POLICY_URL = "https://www.hcemm.eu/cookies-privacy-policy/"
+COOKIE_NOTICE = (
+    "PeakSig uses one essential session cookie to protect requests such as file uploads. "
+    "It does not use tracking cookies."
+)
+
+
+def _initialize_widget_state(key: str, default_value) -> None:
+    """Give a keyed widget one default without also passing a widget default."""
+    if key not in st.session_state:
+        st.session_state[key] = default_value
+
+
 RUNTIME_NOTICE = (
     "Run time is affected by number of input peaks and database size. "
     "Analysis with an input BED with 100k coordinates runs for ~15 seconds "
@@ -97,6 +111,7 @@ def _to_image_with_retry(figure, *, attempts: int = 3, **kwargs) -> bytes:
 
 def export_plotly_download_pair(figure, *, width: int, height: int) -> tuple[bytes, bytes]:
     """Serialize browser launches and prepare SVG/PNG with cold-start retries."""
+    apply_black_plot_text(figure)
     configure_plotly_export_browser()
     with _PLOTLY_EXPORT_LOCK:
         svg = _to_image_with_retry(
@@ -117,6 +132,7 @@ def export_plotly_download_pair(figure, *, width: int, height: int) -> tuple[byt
 
 def export_plotly_svg(figure, *, width: int, height: int) -> bytes:
     """Prepare one SVG using the same guarded browser path as page downloads."""
+    apply_black_plot_text(figure)
     configure_plotly_export_browser()
     with _PLOTLY_EXPORT_LOCK:
         return _to_image_with_retry(
@@ -132,128 +148,68 @@ def render_runtime_notice() -> None:
     st.warning(RUNTIME_NOTICE, icon="⏱️")
 
 
-def render_cookie_banner() -> None:
-    """Render a browser-persistent cookie/privacy notice above the app shell."""
-    cookie_controller = st.container(key="peaksig_cookie_controller")
-    cookie_controller.iframe(
-        f"""
+def clear_legacy_cookie_state() -> None:
+    """Remove obsolete first-party cookies and preferences without setting new ones."""
+    st.container(key="peaksig_cookie_cleanup").iframe(
+        """
         <script>
-        (() => {{
-          const bannerId = "peaksig-cookie-banner";
-          const consentKey = "peaksig_cookie_consent_v1";
-          const cookieName = "peaksig_cookie_consent";
-          const parentWindow = window.parent;
-          const parentDocument = parentWindow.document;
-          const cookieAccepted = parentDocument.cookie
-            .split(";")
-            .some((item) => item.trim() === `${{cookieName}}=accepted`);
-          const storedAccepted = parentWindow.localStorage.getItem(consentKey) === "accepted";
-
-          const existing = parentDocument.getElementById(bannerId);
-          if (cookieAccepted || storedAccepted) {{
-            if (existing) existing.remove();
-            return;
-          }}
-          if (existing) return;
-
-          const banner = parentDocument.createElement("div");
-          banner.id = bannerId;
-          banner.setAttribute("role", "region");
-          banner.setAttribute("aria-label", "Cookie notice");
-          banner.innerHTML = `
-            <div class="peaksig-cookie-message">
-              We use cookies to enhance your browsing experience.
-              <a href="{COOKIE_POLICY_URL}" target="_blank" rel="noopener noreferrer">
-                See our Privacy Policy.
-              </a>
-            </div>
-            <button type="button" id="peaksig-cookie-accept">Accept</button>
-          `;
-
-          const style = parentDocument.createElement("style");
-          style.id = "peaksig-cookie-banner-style";
-          style.textContent = `
-            #${{bannerId}} {{
-              position: fixed;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              z-index: 2147483647;
-              display: flex;
-              align-items: center;
-              justify-content: center;
-              gap: 2rem;
-              min-height: 3.25rem;
-              padding: 0.6rem 1.25rem;
-              box-sizing: border-box;
-              color: #ffffff;
-              background: #13aee8;
-              border-bottom-left-radius: 0.65rem;
-              border-bottom-right-radius: 0.65rem;
-              box-shadow: 0 -3px 14px rgba(17, 72, 111, 0.18);
-              font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-              font-size: 0.94rem;
-              font-weight: 600;
-            }}
-            #${{bannerId}} .peaksig-cookie-message {{
-              text-align: center;
-              line-height: 1.4;
-            }}
-            #${{bannerId}} a {{
-              color: #075f9b;
-              font-weight: 800;
-              text-decoration: underline;
-              text-underline-offset: 0.15em;
-            }}
-            #${{bannerId}} button {{
-              flex: 0 0 auto;
-              min-width: 5.25rem;
-              min-height: 2.45rem;
-              padding: 0.4rem 1rem;
-              color: #075f9b;
-              background: #ffffff;
-              border: 2px solid #ef3f43;
-              border-radius: 0.55rem;
-              font: inherit;
-              font-weight: 800;
-              cursor: pointer;
-            }}
-            #${{bannerId}} button:hover {{
-              color: #ffffff;
-              background: #27679d;
-            }}
-            #${{bannerId}} button:focus-visible,
-            #${{bannerId}} a:focus-visible {{
-              outline: 3px solid #ffffff;
-              outline-offset: 2px;
-            }}
-            @media (max-width: 700px) {{
-              #${{bannerId}} {{
-                flex-direction: column;
-                gap: 0.55rem;
-                padding: 0.7rem 1rem;
-                font-size: 0.86rem;
-              }}
-              #${{bannerId}} button {{ min-height: 2.2rem; }}
-            }}
-          `;
-          parentDocument.head.appendChild(style);
-          parentDocument.body.appendChild(banner);
-
-          parentDocument
-            .getElementById("peaksig-cookie-accept")
-            .addEventListener("click", () => {{
-              parentWindow.localStorage.setItem(consentKey, "accepted");
-              parentDocument.cookie = `${{cookieName}}=accepted; Max-Age=31536000; Path=/; SameSite=Lax`;
-              banner.remove();
-            }});
-        }})();
+        (() => {
+          const appWindow = window.parent;
+          try {
+            const appDocument = appWindow.document;
+            const cookies = appDocument.cookie.split(";").map((item) => item.trim());
+            for (const name of ["peaksig_cookie_consent", "ajs_anonymous_id"]) {
+              if (cookies.some((item) => item.startsWith(name + "="))) {
+                appDocument.cookie = name + "=; Max-Age=0; Path=/; SameSite=Lax";
+              }
+            }
+          } catch {
+            // Cookie access may be restricted by the browser.
+          }
+          try {
+            appWindow.localStorage.removeItem("peaksig_cookie_consent_v1");
+            appWindow.localStorage.removeItem("ajs_anonymous_id");
+          } catch {
+            // Local storage may be blocked independently of cookies.
+          }
+        })();
         </script>
         """,
         height=1,
         width="stretch",
         tab_index=-1,
-        alt="PeakSig cookie consent controller",
+        alt="PeakSig legacy cookie cleanup",
+    )
+
+
+def _enable_refinement_click_away() -> None:
+    """Close refinement expanders on outside clicks, but not from select menus."""
+    st.container(key="peaksig_refinement_script", gap=None).html(
+        """
+        <script>
+        (() => {
+          if (window.peakSigRefinementClickAway) return;
+          window.peakSigRefinementClickAway = true;
+          document.addEventListener("click", (event) => {
+            if (!event.isTrusted) return; // Closing via summary.click() must not close another panel.
+            const target = event.target;
+            if (!(target instanceof Element) || target.closest(
+              '[data-baseweb="popover"], [data-baseweb="menu"], [role="listbox"], [role="option"]'
+            )) return;
+            for (const panel of document.querySelectorAll(
+              '[class*="st-key-peaksig_refine_panels_"] details[open]'
+            )) {
+              if (!panel.contains(target)) {
+                requestAnimationFrame(() => {
+                  if (panel.isConnected && panel.open) panel.querySelector("summary")?.click();
+                });
+              }
+            }
+          }, true);
+        })();
+        </script>
+        """,
+        unsafe_allow_javascript=True,
     )
 
 
@@ -385,9 +341,8 @@ def apply_interface_theme(*, hybrid: bool = False) -> None:
         [data-testid="stMainMenu"] {{
             display: none !important;
         }}
-        /* The cookie controller only injects the fixed consent banner. Keep its
-           iframe alive without reserving a row at the top of the application. */
-        .st-key-peaksig_cookie_controller {{
+        /* Remove legacy cookies without reserving visible space for the iframe. */
+        .st-key-peaksig_cookie_cleanup {{
             position: absolute !important;
             width: 0 !important;
             height: 0 !important;
@@ -397,12 +352,17 @@ def apply_interface_theme(*, hybrid: bool = False) -> None:
             overflow: hidden !important;
             pointer-events: none !important;
         }}
-        .st-key-peaksig_cookie_controller [data-testid="stIFrame"] {{
+        .st-key-peaksig_cookie_cleanup [data-testid="stIFrame"] {{
             width: 0 !important;
             height: 0 !important;
             min-height: 0 !important;
             margin: 0 !important;
             padding: 0 !important;
+        }}
+        [data-testid="stLayoutWrapper"]:has(> .st-key-peaksig_cookie_cleanup) {{
+            position: absolute !important;
+            width: 0 !important;
+            height: 0 !important;
         }}
         [data-testid="stStatusWidget"] {{
             display: none !important;
@@ -439,12 +399,14 @@ def apply_interface_theme(*, hybrid: bool = False) -> None:
             border-color: var(--peaksig-primary);
             box-shadow: inset 4px 0 0 var(--peaksig-accent);
         }}
-        .stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] {{
+        .stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"],
+        .st-key-btn_run_t5_enrich button[kind="primary"] {{
             background: var(--peaksig-primary);
             border-color: var(--peaksig-primary);
         }}
         .stButton > button[kind="primary"]:hover,
-        .stDownloadButton > button[kind="primary"]:hover {{
+        .stDownloadButton > button[kind="primary"]:hover,
+        .st-key-btn_run_t5_enrich button[kind="primary"]:hover {{
             background: var(--peaksig-primary-dark);
             border-color: var(--peaksig-primary-dark);
         }}
@@ -481,6 +443,10 @@ def apply_interface_theme(*, hybrid: bool = False) -> None:
                 padding-right: clamp(1.25rem, 1.5vw, 2rem) !important;
                 padding-bottom: 4rem;
                 padding-left: clamp(1.25rem, 1.5vw, 2rem) !important;
+            }
+            /* Leave room only when the fixed sidebar reopen control is visible. */
+            .stApp:has([data-testid="stExpandSidebarButton"]) [data-testid="stMainBlockContainer"] {
+                padding-top: 3.2rem !important;
             }
             [data-testid="stSidebar"] { min-width: 17rem; }
             [data-testid="stSidebarHeader"] {
@@ -548,28 +514,22 @@ def apply_interface_theme(*, hybrid: bool = False) -> None:
                 border-radius: 50%;
                 background: #28A56A;
             }
-            .peaksig-page-kicker {
-                margin-bottom: 0.35rem;
-                color: var(--peaksig-primary-dark);
-                font-size: 0.72rem;
-                font-weight: 800;
-                letter-spacing: 0.09em;
-                text-transform: uppercase;
-            }
-            .peaksig-page-heading {
+            .peaksig-page-header { padding-top: 0.3rem; }
+            .peaksig-page-header > .peaksig-page-heading {
                 margin: 0;
+                padding: 0;
                 color: var(--peaksig-text);
                 font-size: clamp(2rem, 3vw, 3.2rem);
                 font-weight: 780;
                 letter-spacing: -0.045em;
                 line-height: 1.04;
             }
-            .peaksig-page-description {
+            .peaksig-page-header > .peaksig-page-description {
                 max-width: 68rem;
-                margin: 0.55rem 0 1.2rem;
+                margin: 0.35rem 0 0;
                 color: var(--peaksig-muted);
                 font-size: 1.02rem;
-                line-height: 1.55;
+                line-height: 1.4;
             }
             [data-testid="stMetric"],
             [data-testid="stPlotlyChart"],
@@ -608,7 +568,14 @@ def apply_interface_theme(*, hybrid: bool = False) -> None:
             </style>
             """,
         )
-    render_cookie_banner()
+    clear_legacy_cookie_state()
+    st.html(
+        """<style>
+        [data-testid="stLayoutWrapper"]:has(> .st-key-peaksig_refinement_script),
+        .st-key-peaksig_refinement_script { display: none !important; }
+        </style>"""
+    )
+    _enable_refinement_click_away()
 
 
 WORKFLOW_STATE_PREFIXES = {
@@ -619,6 +586,7 @@ WORKFLOW_STATE_PREFIXES = {
     "pseudobulk": ("pb_", "tab4_"),
     "gwas": ("t8_", "tab8_"),
     "liftover": ("t6_", "tab6_"),
+    "rsid_converter": ("rsid_",),
     "tcga": ("t9_", "tab9_"),
     "manual": ("manual_",),
     "info_help": ("info_help_",),
@@ -646,6 +614,7 @@ WORKFLOW_GROUPS = (
         "Utilities & data",
         (
             ("liftover", "Genome Build Conversion"),
+            ("rsid_converter", "rsID to BED Conversion"),
             ("tcga", "TCGA Expression Explorer"),
         ),
     ),
@@ -708,6 +677,12 @@ WORKFLOW_META = {
         "description": "Convert BED-like genomic intervals between supported reference assemblies.",
         "stages": ("Upload", "Choose assemblies", "Convert", "Download"),
     },
+    "rsid_converter": {
+        "category": "Utilities & data",
+        "title": "rsID to BED Conversion",
+        "description": "Map dbSNP rsIDs to expanded human hg38 BED intervals.",
+        "stages": ("Enter rsIDs", "Set expansion", "Map to hg38", "Download"),
+    },
     "tcga": {
         "category": "Utilities & data",
         "title": "TCGA Expression Explorer",
@@ -740,11 +715,11 @@ def render_plotting_metric_selector(
         st.session_state[key] = "Log2 Odds Ratio"
     elif legacy_value not in (None, *PLOTTING_METRIC_OPTIONS):
         st.session_state[key] = "GIGGLE Score"
+    _initialize_widget_state(key, "GIGGLE Score")
 
     selected_metric = st.selectbox(
         label,
         options=PLOTTING_METRIC_OPTIONS,
-        index=0,
         key=key,
         help="Changes the metric used for ranking and plotting the stored enrichment results.",
     )
@@ -752,16 +727,27 @@ def render_plotting_metric_selector(
     return selected_metric, metric_column
 
 
+def create_refinement_panels(*, key_prefix: str, show_annotation_filters: bool = True):
+    """Place optional annotation filters and plot settings on one row."""
+    panels = st.container(key=f"peaksig_refine_panels_{key_prefix}", gap=None)
+    if not show_annotation_filters:
+        return None, panels
+    filters, plot = panels.columns(2, gap="small")
+    return filters.expander("Annotation filters", key=f"{key_prefix}_annotation_filters"), plot
+
+
 def render_boxplot_controls(
     *,
     key_prefix: str,
     label: str = "Plot settings",
     metric_key: str | None = None,
+    expander_key: str | None = None,
+    dot_size_key: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Render compact, workflow-local enrichment-plot controls."""
     selected_metric = None
     metric_column = None
-    with st.expander(f"🎨 {label}", expanded=False):
+    with st.expander(f"🎨 {label}", expanded=False, key=expander_key):
         st.caption(
             "Settings apply only to this analysis. CATlas and Fetal Lung have one "
             "track per cell type and are displayed as bar charts instead."
@@ -770,25 +756,46 @@ def render_boxplot_controls(
         if metric_key is not None:
             selected_metric, metric_column = render_plotting_metric_selector(key=metric_key)
 
+        if dot_size_key is not None:
+            st.radio(
+                "Dot Size Represents:",
+                options=["Enrichment Score", "Number of Database Tracks"],
+                horizontal=True,
+                key=dot_size_key,
+                help="Scale dots by enrichment strength or by the number of contributing reference tracks.",
+            )
+
         col1, col2, col3 = st.columns(3)
+        show_points_key = f"{key_prefix}_show_points"
+        point_colors_key = f"{key_prefix}_point_colors"
+        layer_key = f"{key_prefix}_layer"
+        outliers_key = f"{key_prefix}_outliers"
+        axis_scale_key = f"{key_prefix}_axis_scale"
+        split_key = f"{key_prefix}_split"
+        min_group_key = f"{key_prefix}_min_group_n"
+        _initialize_widget_state(show_points_key, True)
+        _initialize_widget_state(point_colors_key, "Metadata colors")
+        _initialize_widget_state(layer_key, "Background")
+        _initialize_widget_state(outliers_key, "Include outliers")
+        _initialize_widget_state(axis_scale_key, "Linear")
+        _initialize_widget_state(split_key, "None")
+        _initialize_widget_state(min_group_key, 5)
+
         col1.checkbox(
             "Show sample points",
-            value=True,
-            key=f"{key_prefix}_show_points",
+            key=show_points_key,
             help="Show every database track/sample contributing to each displayed box.",
         )
         col2.selectbox(
             "Point appearance",
             options=["Metadata colors", "Monochrome"],
-            index=0,
-            key=f"{key_prefix}_point_colors",
+            key=point_colors_key,
             help="Metadata colors use classification for fill and cancer status for borders.",
         )
         col3.selectbox(
             "Box layer",
             options=["Background", "Foreground (20% visible)"],
-            index=0,
-            key=f"{key_prefix}_layer",
+            key=layer_key,
             help="Foreground boxes are drawn over the points with highly transparent fill.",
         )
 
@@ -796,22 +803,19 @@ def render_boxplot_controls(
         col4.selectbox(
             "Extreme values",
             options=["Hide outliers (1.5×IQR)", "Include outliers"],
-            index=1,
-            key=f"{key_prefix}_outliers",
+            key=outliers_key,
             help="Choose whether points beyond the standard 1.5×IQR whiskers remain visible.",
         )
         col5.selectbox(
             "Value-axis scale",
             options=["Linear", "Log (positive values only)"],
-            index=0,
-            key=f"{key_prefix}_axis_scale",
+            key=axis_scale_key,
             help="Use a log scale to compress large score ranges; non-positive values are transformed safely where supported.",
         )
         col6.selectbox(
             "Split boxes by",
             options=["None", "Cancer status", "Classification"],
-            index=0,
-            key=f"{key_prefix}_split",
+            key=split_key,
             help="Splitting is available when the selected reference has the required annotations.",
         )
 
@@ -819,8 +823,7 @@ def render_boxplot_controls(
         col7.selectbox(
             "Minimum samples per subgroup",
             options=[3, 5],
-            index=1,
-            key=f"{key_prefix}_min_group_n",
+            key=min_group_key,
             help="Required in both subgroups before a rank-sum p-value is calculated.",
         )
 
@@ -842,11 +845,11 @@ def render_minimum_boxplot_samples(
     database_key_suffix = database_id(database_name)
     if database_key_suffix:
         widget_key = f"{widget_key}::{database_key_suffix}"
+    _initialize_widget_state(widget_key, default_min_samples)
     return int(host.number_input(
         "Min samples per row",
         min_value=1,
         max_value=500,
-        value=default_min_samples,
         step=1,
         key=widget_key,
         disabled=fixed_min_samples,
@@ -882,20 +885,21 @@ def render_reference_filters(
     resolved_min_samples_key = min_samples_key or f"{key_prefix}_min_ref_samples"
     if database_key_suffix:
         resolved_min_samples_key = f"{resolved_min_samples_key}::{database_key_suffix}"
+    resolved_min_peaks_key = min_peaks_key or f"{key_prefix}_min_db_peaks"
+    _initialize_widget_state(resolved_min_peaks_key, int(default_min_peaks))
+    _initialize_widget_state(resolved_min_samples_key, int(default_min_samples))
     peak_col, sample_col = host.columns(2)
     min_peaks = int(peak_col.number_input(
         "Filter: Min peaks in Database Track",
         min_value=0,
-        value=int(default_min_peaks),
         step=100,
-        key=min_peaks_key or f"{key_prefix}_min_db_peaks",
+        key=resolved_min_peaks_key,
         help="Exclude reference tracks whose indexed peak count is below this value.",
     ))
     min_samples = int(sample_col.number_input(
         "Min samples per Factor/Label",
         min_value=1,
         max_value=500,
-        value=int(default_min_samples),
         step=1,
         key=resolved_min_samples_key,
         disabled=fixed_min_samples,
@@ -916,41 +920,56 @@ def render_sample_display_options(
     sample_names: list[str] | None = None,
     infer_label: str = "Infer Cohort / Group from Filename",
     infer_help: str | None = None,
+    compact: bool = False,
 ) -> dict[str, object]:
     """Render filename-derived sample labels even before matrix ingestion."""
     host = container if container is not None else st
-    auto_group = host.checkbox(
-        infer_label,
-        value=False,
-        key=f"{key_prefix}_infer_cohort_check",
-        help=infer_help or (
-            "Extract the first filename token as the cohort/group. If unchecked, "
-            "a neutral 'All Samples' annotation is used."
-        ),
+    auto_group_key = f"{key_prefix}_infer_cohort_check"
+    label_mode_key = f"{key_prefix}_label_mode_choice"
+    _initialize_widget_state(auto_group_key, False)
+    _initialize_widget_state(label_mode_key, "Full Name")
+    label_host, group_host = (
+        host.columns([1.3, 1], gap="small", vertical_alignment="bottom") if compact else (host, host)
     )
-    label_mode = host.selectbox(
-        "X-axis Sample Label Format",
+
+    def render_auto_group():
+        return group_host.checkbox(
+            infer_label,
+            key=auto_group_key,
+            help=infer_help or (
+                "Extract the first filename token as the cohort/group. If unchecked, "
+                "a neutral 'All Samples' annotation is used."
+            ),
+        )
+
+    if not compact:
+        auto_group = render_auto_group()
+    label_mode = label_host.selectbox(
+        "Heatmap labels" if compact else "X-axis Sample Label Format",
         options=["Full Name", "Custom Delimited Positions"],
-        index=0,
-        key=f"{key_prefix}_label_mode_choice",
+        key=label_mode_key,
         help="Choose whether heatmap axes show complete sample names or selected filename fields.",
     )
+    if compact:
+        auto_group = render_auto_group()
 
     custom_delim = "_"
     custom_indices = [0]
     if label_mode == "Custom Delimited Positions":
         delimiter_col, index_col = host.columns([1, 2])
+        delimiter_key = f"{key_prefix}_delim_in"
+        indices_key = f"{key_prefix}_idx_in"
+        _initialize_widget_state(delimiter_key, "_")
+        _initialize_widget_state(indices_key, "0, 1")
         custom_delim = delimiter_col.text_input(
             "Delimiter",
-            value="_",
             max_chars=3,
-            key=f"{key_prefix}_delim_in",
+            key=delimiter_key,
             help="Character separating filename segments, for example '_', '-', or '.'.",
         ) or "_"
         index_text = index_col.text_input(
-            "Indices to Keep (comma-separated, 0-indexed)",
-            value="0, 1",
-            key=f"{key_prefix}_idx_in",
+            "Fields to keep" if compact else "Indices to Keep (comma-separated, 0-indexed)",
+            key=indices_key,
             help="For example, use '0' for the first segment or '0, 1' for the first two.",
         )
         try:
@@ -976,10 +995,16 @@ def render_sample_display_options(
     else:
         display_label = preview_name
     group_label = parts[0] if auto_group and parts else "All Samples"
-    host.caption(
-        f"Preview for `{preview_name}`: X-axis label = **`{display_label}`** · "
-        f"Top annotation = **`{group_label}`**"
-    )
+    if not compact:
+        host.caption(
+            f"Preview for `{preview_name}`: X-axis label = **`{display_label}`** · "
+            f"Top annotation = **`{group_label}`**"
+        )
+    elif label_mode == "Custom Delimited Positions":
+        def shorten(value, limit):
+            return value if len(value) <= limit else f"{value[:limit - 9]}…{value[-8:]}"
+
+        host.caption(f"Preview: `{shorten(display_label, 32)}` · Group: `{shorten(group_label, 20)}`")
     return {
         "label_mode": label_mode,
         "delimiter": custom_delim,
@@ -1027,8 +1052,6 @@ def render_global_export() -> None:
                 type="primary",
                 width="stretch",
             )
-        else:
-            st.caption("Prepare the bundle when you are ready to download it.")
     else:
         st.caption("No data cached yet.")
 
@@ -1044,6 +1067,7 @@ def render_plotly_figure_downloads(
 ) -> None:
     """Lazily prepare and cache vector/raster downloads for a Plotly figure."""
     host = container if container is not None else st
+    apply_black_plot_text(figure)
     cache_key = f"_peaksig_plotly_export::{key_prefix}"
     prepare_clicked = host.button(
         "Prepare figure downloads",
@@ -1087,7 +1111,6 @@ def render_plotly_figure_downloads(
             cached = None
 
     if cached is None:
-        host.caption("Figure files are generated only when requested.")
         return
 
     svg_col, png_col = host.columns(2)
@@ -1124,6 +1147,7 @@ def persistent_file_uploader(
     *,
     key: str,
     accept_multiple_files: bool = False,
+    show_restored_file_names: bool = True,
     **kwargs,
 ):
     """Render an uploader whose data survives workflow route changes.
@@ -1149,15 +1173,37 @@ def persistent_file_uploader(
 
     live_files = uploaded if accept_multiple_files else ([uploaded] if uploaded is not None else [])
     if live_files:
-        upload_store[key] = [
-            {
+        accepted_types = kwargs.get("type") or []
+        if isinstance(accepted_types, str):
+            accepted_types = [accepted_types]
+        bed_capable = bool(
+            {str(value).lower().lstrip(".") for value in accepted_types}
+            & {"bed", "narrowpeak", "broadpeak"}
+        )
+        stored_files = []
+        for upload in live_files:
+            payload = upload.getvalue()
+            changed_count = 0
+            lower_name = str(upload.name).lower()
+            if bed_capable and not lower_name.endswith((".vcf", ".vcf.gz")):
+                payload, changed_count = normalize_bed_chromosome_prefix(payload)
+            stored_files.append({
                 "name": upload.name,
                 "type": getattr(upload, "type", "") or "",
-                "data": upload.getvalue(),
-            }
-            for upload in live_files
+                "data": payload,
+                "chromosome_prefix_added": changed_count,
+            })
+            if changed_count:
+                st.warning(
+                    f"{upload.name}: PeakSig added the `chr` prefix to "
+                    f"{changed_count:,} chromosome value(s) before analysis."
+                )
+        upload_store[key] = stored_files
+        normalized_uploads = [
+            _PersistedUpload(item["data"], item["name"], item.get("type", ""))
+            for item in stored_files
         ]
-        return uploaded
+        return normalized_uploads if accept_multiple_files else normalized_uploads[0]
 
     cached_files = upload_store.get(key, [])
     if not cached_files:
@@ -1167,7 +1213,18 @@ def persistent_file_uploader(
         _PersistedUpload(item["data"], item["name"], item.get("type", ""))
         for item in cached_files
     ]
-    st.caption("Using previously loaded input: " + ", ".join(item.name for item in restored))
+    if show_restored_file_names:
+        st.caption("Using previously loaded input: " + ", ".join(item.name for item in restored))
+    else:
+        count = len(restored)
+        st.caption(f"Using {count:,} previously loaded {'file' if count == 1 else 'files'}.")
+    for item in cached_files:
+        changed_count = int(item.get("chromosome_prefix_added", 0) or 0)
+        if changed_count:
+            st.warning(
+                f"{item['name']}: PeakSig added the `chr` prefix to "
+                f"{changed_count:,} chromosome value(s) before analysis."
+            )
     return restored if accept_multiple_files else restored[0]
 
 
@@ -1239,6 +1296,13 @@ def _activate_route(route_key: str) -> None:
     st.session_state[WORKFLOW_ROUTE_KEY] = route_key
 
 
+def activate_workflow_route(route_key: str) -> None:
+    """Navigate to a known workflow from content outside the sidebar."""
+    if route_key not in WORKFLOW_META:
+        raise ValueError(f"Unknown PeakSig workflow route: {route_key}")
+    _activate_route(route_key)
+
+
 def is_hybrid_interface() -> bool:
     """Return the sole supported results-forward PeakSig interface."""
     return True
@@ -1252,7 +1316,7 @@ def _render_workflow_navigation(active_route: str) -> None:
                 route_label,
                 key=f"workflow_nav_{route_key}",
                 type="primary" if route_key == active_route else "secondary",
-                use_container_width=True,
+                width="stretch",
                 on_click=_activate_route,
                 args=(route_key,),
             )
@@ -1270,13 +1334,21 @@ def render_workflow_sidebar() -> str:
             "Workflow Guide",
             key="workflow_nav_home",
             type="primary" if active_route == "home" else "secondary",
-            use_container_width=True,
+            width="stretch",
             on_click=_activate_route,
             args=("home",),
         )
         _render_workflow_navigation(active_route)
 
         st.divider()
+        st.caption(COOKIE_NOTICE)
+        st.button(
+            "PeakSig privacy & data retention",
+            key="workflow_nav_privacy",
+            type="tertiary",
+            on_click=_activate_route,
+            args=("info_help",),
+        )
         if not is_hybrid_interface():
             with st.expander("Export all cached results", expanded=False):
                 render_global_export()
@@ -1286,28 +1358,14 @@ def render_workflow_sidebar() -> str:
 
 
 def render_workflow_header(route_key: str) -> None:
-    meta = WORKFLOW_META[route_key]
-    if is_hybrid_interface():
-        if route_key == "home":
-            return
-
-        st.markdown(
-            f"""
-            <div class="peaksig-page-kicker">{meta['category']}</div>
-            <h1 class="peaksig-page-heading">{meta['title']}</h1>
-            <p class="peaksig-page-description">{meta['description']}</p>
-            """,
-            unsafe_allow_html=True,
-        )
-
+    if route_key == "home":
         return
-
-    st.caption(f"Local project / {meta['category']} / {meta['title']}")
-    st.title(meta["title"])
-    st.write(meta["description"])
-
-    with st.container(border=True):
-        columns = st.columns(4)
-        for index, (column, stage) in enumerate(zip(columns, meta["stages"]), start=1):
-            column.caption(f"STEP {index}")
-            column.markdown(f"**{stage}**")
+    meta = WORKFLOW_META[route_key]
+    st.html(
+        f"""
+        <header class="peaksig-page-header">
+            <h1 class="peaksig-page-heading">{escape(meta['title'])}</h1>
+            <p class="peaksig-page-description">{escape(meta['description'])}</p>
+        </header>
+        """,
+    )

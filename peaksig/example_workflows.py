@@ -18,6 +18,28 @@ from peaksig.ui_shell import WORKFLOW_UPLOAD_STORE_KEY
 APP_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_ROOT = APP_ROOT / "example_files"
 EXAMPLE_HIGHLIGHT_STORE_KEY = "_peaksig_example_highlights"
+PATTERN_TCGA_DIR = "4_pattern_enrichment/tcga_atac_replicate_consensus_expand501"
+PATTERN_TCGA_FILES = tuple(
+    f"{PATTERN_TCGA_DIR}/{sample}.bed"
+    for sample in (
+        "LUAD_TCGA-91-A4BC",
+        "LUAD_TCGA-93-A4JO",
+        "LUAD_TCGA-L4-A4E6",
+        "LUAD_TCGA-MP-A4SV",
+        "LUAD_TCGA-NJ-A4YG",
+        "LUSC_TCGA-33-A4WN",
+        "LUSC_TCGA-77-A5G6",
+        "LUSC_TCGA-85-A4CN",
+        "LUSC_TCGA-85-A4JB",
+        "LUSC_TCGA-J1-A4AH",
+    )
+)
+PATTERN_TCGA_METADATA = f"{PATTERN_TCGA_DIR}/sample_metadata.csv"
+PATTERN_TCGA_INPUT_SUMMARY = (
+    "hg38 ATAC-seq replicate-consensus peak BEDs for five TCGA-LUAD and five "
+    "TCGA-LUSC samples (PMID: 30361341), with 501 bp flanks before merging, "
+    "plus a sample metadata CSV."
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +49,7 @@ class ExampleSpec:
     input_summary: str
     configured_parameters: str
     files: tuple[str, ...] = ()
+    sample_metadata_file: str | None = None
 
 
 EXAMPLES: dict[str, ExampleSpec] = {
@@ -65,18 +88,13 @@ EXAMPLES: dict[str, ExampleSpec] = {
             "Identify differential regulatory peak patterns between lung adenocarcinoma "
             "and lung squamous cell carcinoma and annotate their transcription factors."
         ),
-        input_summary=(
-            "Peak-calling BED files for five TCGA-LUAD and five TCGA-LUSC samples "
-            "(PMID: 30361341)."
-        ),
+        input_summary=PATTERN_TCGA_INPUT_SUMMARY,
         configured_parameters=(
-            "Infer cohort from filenames; k-means with 2 clusters; Cistrome Tranfac; "
+            "Group by the Cohort column; k-means with 2 clusters; Cistrome Tranfac; "
             "minimum 3 samples per plotted row; focused factors TTF1 and TP63."
         ),
-        files=tuple(
-            f"4_pattern_enrichment/{path.name}"
-            for path in sorted((EXAMPLE_ROOT / "4_pattern_enrichment").glob("*.bed"))
-        ),
+        files=PATTERN_TCGA_FILES,
+        sample_metadata_file=PATTERN_TCGA_METADATA,
     ),
     "pattern_histone": ExampleSpec(
         title="LUAD versus LUSC H3K27ac patterns",
@@ -84,18 +102,13 @@ EXAMPLES: dict[str, ExampleSpec] = {
             "Identify differential regulatory peak patterns between lung adenocarcinoma "
             "and lung squamous cell carcinoma and compare their enhancer contexts."
         ),
-        input_summary=(
-            "Peak-calling BED files for five TCGA-LUAD and five TCGA-LUSC samples "
-            "(PMID: 30361341)."
-        ),
+        input_summary=PATTERN_TCGA_INPUT_SUMMARY,
         configured_parameters=(
-            "Infer cohort from filenames; k-means with 2 clusters; ENCODE Histone; "
+            "Group by the Cohort column; k-means with 2 clusters; ENCODE Histone; "
             "factor H3K27ac; broad_organ grouping; split boxplots by cancer status."
         ),
-        files=tuple(
-            f"4_pattern_enrichment/{path.name}"
-            for path in sorted((EXAMPLE_ROOT / "4_pattern_enrichment").glob("*.bed"))
-        ),
+        files=PATTERN_TCGA_FILES,
+        sample_metadata_file=PATTERN_TCGA_METADATA,
     ),
     "pseudobulk_nsclc": ExampleSpec(
         title="LUAD versus LUSC quantitative regulatory patterns",
@@ -120,13 +133,14 @@ EXAMPLES: dict[str, ExampleSpec] = {
             "and examine overlapping transcription factors."
         ),
         input_summary=(
-            "Prostate cancer risk loci from PMID: 37945903, converted to human hg38 with PeakSig."
+            "451 prostate cancer risk loci from PMID: 37945903, resolved to hg38 from "
+            "dbSNP with 25 bp added on each side."
         ),
         configured_parameters=(
             "Supervised workflow; ENCODE Histone; factor H3K27ac; Organ grouping; target "
             "categories prostate gland and epithelium,prostate gland."
         ),
-        files=("6_epigenetic_context/prostate_risk_loci_hg19_nat_gen_2023.hg38.bed",),
+        files=("6_epigenetic_context/Prostate_cancer_risk_loci_nat_gen_2023.bed",),
     ),
     "context_prostate_rsids": ExampleSpec(
         title="Prostate cancer risk-locus context from dbSNP IDs",
@@ -157,6 +171,17 @@ def example_paths(example_id: str) -> list[Path]:
     return paths
 
 
+def example_sample_metadata_path(example_id: str) -> Path | None:
+    """Return optional bundled sample metadata separately from workflow inputs."""
+    relative_path = EXAMPLES[example_id].sample_metadata_file
+    if relative_path is None:
+        return None
+    path = EXAMPLE_ROOT / relative_path
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing packaged PeakSig example metadata: {path}")
+    return path
+
+
 def example_text(example_id: str) -> str:
     """Read the single text-like input associated with an example."""
     paths = example_paths(example_id)
@@ -169,6 +194,8 @@ def example_text(example_id: str) -> str:
 def example_download_payload(example_id: str) -> tuple[bytes, str, str]:
     """Return packaged example data, preserving single files and zipping file sets."""
     paths = example_paths(example_id)
+    if (metadata_path := example_sample_metadata_path(example_id)) is not None:
+        paths.append(metadata_path)
     if len(paths) == 1:
         path = paths[0]
         suffix = path.suffix.lower()
@@ -203,19 +230,23 @@ def render_example_download(example_id: str, *, label: str = "Download example")
     )
 
 
-def cache_example_uploads(upload_key: str, example_id: str) -> None:
-    """Load packaged inputs into the persistent uploader cache."""
+def _cache_upload_paths(upload_key: str, paths: Iterable[Path], content_type: str) -> None:
     upload_store = st.session_state.setdefault(WORKFLOW_UPLOAD_STORE_KEY, {})
     upload_store[upload_key] = [
         {
             "name": path.name,
-            "type": "text/plain",
+            "type": content_type,
             "data": path.read_bytes(),
         }
-        for path in example_paths(example_id)
+        for path in paths
     ]
     # An existing uploader widget would otherwise take precedence over the cache.
     st.session_state.pop(upload_key, None)
+
+
+def cache_example_uploads(upload_key: str, example_id: str) -> None:
+    """Load packaged inputs into the persistent uploader cache."""
+    _cache_upload_paths(upload_key, example_paths(example_id), "text/plain")
 
 
 def activate_example(
@@ -223,6 +254,7 @@ def activate_example(
     *,
     description_key: str,
     upload_key: str | None = None,
+    metadata_upload_key: str | None = None,
     state_values: Mapping[str, object] | None = None,
     clear_keys: Iterable[str] = (),
     clear_prefixes: Iterable[str] = (),
@@ -233,9 +265,13 @@ def activate_example(
     """Configure a packaged example from a Streamlit button callback."""
     if upload_key is not None:
         cache_example_uploads(upload_key, example_id)
+    if metadata_upload_key is not None:
+        metadata_path = example_sample_metadata_path(example_id)
+        if metadata_path is not None:
+            _cache_upload_paths(metadata_upload_key, [metadata_path], "text/csv")
     upload_store = st.session_state.setdefault(WORKFLOW_UPLOAD_STORE_KEY, {})
     for stale_upload_key in clear_upload_keys:
-        if stale_upload_key != upload_key:
+        if stale_upload_key not in (upload_key, metadata_upload_key):
             upload_store.pop(stale_upload_key, None)
             st.session_state.pop(stale_upload_key, None)
     prefixes = tuple(clear_prefixes)

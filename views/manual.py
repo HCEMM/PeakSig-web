@@ -65,13 +65,15 @@ REFERENCE_COLLECTION_DETAILS = {
     },
     "TCGA ATAC": {
         "accessed": "Not specified",
-        "version": "Not specified",
+        "version": "Replicate consensus v2 (501 bp flanks)",
         "analysis": (
-            "The combined peak-call file from the TCGA-ATAC cohort was used. For each sample, "
-            "regions above the inflection point were retained and proximal sites were merged to "
-            "create a uniform peak call."
+            "Within each technical replicate, we ranked the normalized signal across 501 bp "
+            "pan-cancer peak windows and fitted a knee using the maximum distance below the chord "
+            "joining the rank curve endpoints. We retained windows with signal above both technical "
+            "replicate knees, extended each window by 501 bp on either side within chromosome "
+            "bounds, and merged overlapping or adjacent windows."
         ),
-        "notes": "",
+        "notes": "The collection contains 386 paired tumor aliquots across 23 cancer types.",
         "pubmed_id": "30361341",
         "citation": 'Corces et al. "The chromatin accessibility landscape of primary human cancers." Science (2018).',
     },
@@ -242,6 +244,7 @@ This grouped horizontal bar chart compares the frequency of factor overlap acros
 This binary heatmap summarizes chromatin-accessibility patterns across samples and groups consensus peaks into regulatory prototypes.
 
 - **Columns:** Individual samples, with a top annotation showing their cohort or group.
+- **Top mini heatmap:** For up to 12 prototypes, the fraction of member peaks present in each sample. Additional annotation strips can be selected from uploaded sample metadata.
 - **Rows:** Consensus peaks that pass the active-sample filters.
 - **Cells:** Binary overlap state, where 1 indicates an accessible or overlapping peak and 0 indicates no overlap.
 - **Left annotation (P1, P2, ...):** Regulatory prototypes assigned to peaks with similar binary patterns.
@@ -473,18 +476,18 @@ def _render_quick_start() -> None:
         data=example_bytes,
         file_name=EXAMPLE_BED.name,
         mime="text/plain",
-        use_container_width=True,
+        width="stretch",
     )
     enrichment_col.button(
         "Load in Reference Enrichment",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         on_click=_load_example,
         args=("region_enrichment", "s_up_0"),
     )
     matrix_col.button(
         "Load in Context Explorer",
-        use_container_width=True,
+        width="stretch",
         on_click=_load_example,
         args=("gwas", "t8_bed_file"),
     )
@@ -597,9 +600,11 @@ def _render_gene_tutorial() -> None:
         "to classify SCLC."
     )
     st.write(
-        "Paste a gene list or upload a text file. Open **BED Generation & "
-        "Background Settings** to choose promoter or gene-body regions, set the "
-        "flanks, and define the background. Select a reference database and click "
+        "Paste or upload the target gene list. Use the **Background genes (optional)** "
+        "panel next to it to paste or upload a comparison list; leave it blank to use "
+        "all other GENCODE genes, as this example does. Target genes are excluded from "
+        "the background. Open **BED Generation** to choose promoter or gene-body regions "
+        "and set the same flanks for both lists. Select a reference database and click "
         "**Run Analysis**; PeakSig generates the intervals and performs "
         "enrichment in one step."
     )
@@ -644,9 +649,12 @@ def _render_pattern_tutorial() -> None:
         icon="⚠️",
     )
     st.write(
-        "This example compares five LUAD and five LUSC BED files. Optionally, "
-        "upload sample annotations or infer groups from filename prefixes, then "
-        "click **Ingest & Build Matrix**."
+        "Both examples load hg38 ATAC-seq replicate-consensus peaks for five LUAD "
+        "and five LUSC samples, using 501 bp flanks on each retained window before merging. "
+        "The bundled sample metadata CSV sets the cohort "
+        "and display label for each sample. **Download example** includes the BEDs "
+        "and the CSV. For your own files, upload sample metadata or infer groups "
+        "from filename prefixes, then click **Ingest & Build Matrix**."
     )
     _manual_screenshot(14)
     st.write(
@@ -766,7 +774,7 @@ For the Epigenetic Context Explorer, users may alternatively upload a pre-filter
 
 #### Gene lists
 
-Gene-Centric Enrichment accepts a pasted list or TXT/CSV file. Use one current human gene symbol per line, or place symbols in a `Symbol` column. Unrecognized and duplicate symbols are reported or removed.
+Gene-Centric Enrichment accepts pasted gene symbols or TXT, CSV, and TSV uploads for target genes and, optionally, background genes. Use one current human gene symbol per line or put symbols in a `Symbol` column. Pasted and uploaded symbols in the same panel are combined and deduplicated. Unmatched symbols are reported, and target genes are excluded from the background. If you leave the background blank, PeakSig uses all other GENCODE genes.
 
 #### Binary pattern matrices
 
@@ -792,7 +800,7 @@ def _workflow_table() -> pd.DataFrame:
     return pd.DataFrame(
         [
             ("Reference Enrichment", "One or more region sets", "Rank matching reference tracks and biological groups"),
-            ("Gene-Centric Enrichment", "Target gene symbols", "Compare target gene regions with a generated gene background"),
+            ("Gene-Centric Enrichment", "Target gene symbols; optional background genes", "Compare target gene regions with a supplied or default gene background"),
             ("Locus Explorer", "One coordinate window or gene", "Inspect direct local overlaps and consistency across tracks"),
             ("Pattern Enrichment", "BED sets or binary matrix", "Discover recurrent binary patterns and annotate peak prototypes"),
             ("[Pseudo]bulk Profiling", "Continuous peak-by-sample matrix", "Filter, cluster, and annotate quantitative peak signatures"),
@@ -806,7 +814,7 @@ def _workflow_table() -> pd.DataFrame:
 
 def _render_workflows() -> None:
     st.subheader("Choosing an analysis")
-    st.dataframe(_workflow_table(), hide_index=True, use_container_width=True)
+    st.dataframe(_workflow_table(), hide_index=True, width="stretch")
 
     workflow = st.selectbox(
         "Workflow details",
@@ -821,8 +829,8 @@ def _render_workflows() -> None:
             "are shown as boxplots; single-observation references are shown as bars."
         ),
         "Gene-Centric Enrichment": (
-            "Maps genes to GENCODE v49 promoter or gene-body regions and constructs an "
-            "all-other-genes or seeded random background. Interpret results as differential "
+            "Maps target and background genes to GENCODE v49 promoter or gene-body regions. "
+            "Supply a custom background or use all other GENCODE genes. Interpret results as differential "
             "overlap between the target and selected background, which should match the "
             "biological question."
         ),
@@ -874,7 +882,7 @@ def _render_interpretation() -> None:
         ],
         columns=["Result", "Meaning", "Interpretation caution"],
     )
-    st.dataframe(metrics, hide_index=True, use_container_width=True)
+    st.dataframe(metrics, hide_index=True, width="stretch")
 
     st.markdown(
         """
@@ -917,7 +925,7 @@ def _render_references(*, key_prefix: str = "manual") -> None:
                 "Version": detail.get("version", "Not specified"),
             }
         )
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     st.markdown(
         """
 Choose references based on the biological hypothesis rather than the expected answer. Mixed collections are useful for discovery; cancer-only and normal/developmental collections provide more focused comparisons. Track-level metadata are used for factor, tissue, subtype, classification, and disease-context groupings when available.
@@ -1100,7 +1108,7 @@ def _render_option_explanations() -> None:
             """
 PeakSig initially displays enrichment results grouped by factor. **Target Factor** can restrict the results to one assay or factor, such as H3K27ac, and **Grouping Annotation** determines how those results are organized, for example by `broad_organ`, `level_1_system`, `level_2_system`, or `level_3_system`.
 
-**Filter Grouping Annotation** selects an additional annotation field for filtering, and **Filter categories to keep** restricts the plot to selected organs, tissues, or other categories without rerunning the enrichment analysis.
+In Reference Enrichment, Pattern Enrichment, [Pseudo]bulk Profiling, and Epigenetic Context, open **Annotation filters** for **Filter Grouping Annotation** and **Filter categories to keep**. Reference Enrichment also places the cancer and classification filters there when available. These controls narrow what is plotted without rerunning enrichment. The separate **Plot settings** panel controls how results are drawn.
             """,
         ),
         (
@@ -1118,7 +1126,9 @@ PeakSig initially displays enrichment results grouped by factor. **Target Factor
             """
 The co-localization analysis examines whether selected reference factors overlap the same loci in an uploaded BED file. **Input BED file** selects the query dataset, and **Factors / labels from database** selects up to 10 factors.
 
-**Clustering method** can use K-means, Dynamic Tree Cut, or pattern ordering without cluster assignment. K-means uses **Number of clusters (k)** to define the requested cluster count. **Maximum loci in heatmap** is limited to 20,000 loci for K-means or pattern ordering and 5,000 loci for Dynamic Tree Cut because hierarchical linkage has substantially higher memory requirements; larger inputs are sampled at evenly spaced positions.
+**Clustering method** can use K-means, Dynamic Tree Cut, or pattern ordering without cluster assignment. K-means uses **Number of clusters (k)** to define the requested cluster count. **Exclude loci with zero overlap** is on by default. It removes loci without overlap in any displayed factor or annotation category before clustering and excludes them from the summaries and downloads. Uncheck it to keep all unique query loci.
+
+Heatmaps with more than 15,000 loci or one million overlap cells are rendered as static images using TileSig when installed. The image is limited by pixel resolution; the matrix download contains the exact values for every retained locus.
             """,
         ),
         (
@@ -1128,7 +1138,17 @@ The co-localization analysis examines whether selected reference factors overlap
 
 **Linkage** determines how distances between groups are calculated. **DeepSplit Sensitivity** controls additional subdivision of large branches, and **Min Cluster/Prototype Size** defines the smallest group retained independently. **Merge Pruned to Nearest** reassigns members of undersized groups to the most similar retained cluster, while **Analysis/Random Seed** makes downsampling and stochastic steps reproducible.
 
-In Pattern Enrichment and [Pseudo]bulk Profiling, Dynamic Tree Cut uses 15,000 peaks by default and accepts at most 25,000 peaks. Reference Enrichment co-localization uses a separate 5,000-locus limit.
+In [Pseudo]bulk Profiling, Dynamic Tree Cut uses 15,000 peaks by default and accepts at most 25,000 peaks. Pattern Enrichment fits distinct binary profiles, as described below. Reference Enrichment co-localization fits the hierarchical tree on up to 5,000 evenly spaced loci to bound memory use and assigns remaining loci to the nearest fitted cluster by overlap profile.
+            """,
+        ),
+        (
+            "Pattern Enrichment prototype fitting",
+            """
+After the active-sample filters, identical binary rows are counted once for fitting. **Maximum patterns to analyze** fits the most frequent distinct patterns (20,000 by default and in both examples, up to 25,000). K-means fits the binary values without PCA and weights each fitted pattern by its peak count. Dynamic Tree Cut uses PCA and hierarchical linkage on fitted patterns; the default **Cut Height** is 0.85, the default **DeepSplit Sensitivity** is 0, and **Min Prototype Size** is measured in represented peaks, not distinct patterns.
+
+Each out-of-fit pattern is compared to the fitted patterns using **Jaccard similarity** (shared active samples divided by samples active in either pattern). The two best scores must come from different prototypes to count as a close call. By default, a match must have similarity of at least 0.50 and lead the next prototype by more than 0.05; weak or ambiguous patterns are retained as **Unassigned (0)** and excluded from prototype enrichment. Exact fitted patterns keep their fitted labels unless pruned.
+
+The full heatmap retains all eligible peaks. With more than 2,000 rows, PeakSig uses a static image (TileSig when installed). **Download Patterns & Counts** provides the distinct binary signatures and their counts, while peak assignments include prototype labels and assignment confidence.
             """,
         ),
         (

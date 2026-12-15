@@ -12,7 +12,7 @@ from typing import Iterable
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
-from peaksig.validation import validate_bed_bytes
+from peaksig.validation import normalize_bed_chromosome_prefix, validate_bed_bytes
 
 
 class VariantInputError(ValueError):
@@ -178,14 +178,45 @@ def rsids_to_bed(
         raise VariantInputError(
             "None of the supplied dbSNP identifiers were found in the bundled hg38 lookup."
         )
-    warning = None
+
+    # Distinct rsIDs can resolve to the same hg38 interval (for example when
+    # dbSNP retains aliases for one variant). PeakSig's matrix output names
+    # rows by genomic coordinate, so keeping both records would create a
+    # duplicate DataFrame index and later make pandas reindexing fail. Collapse
+    # coordinate-identical mappings while retaining every rsID as an alias.
+    records_by_coordinate: dict[tuple[str, int, int], dict[str, object]] = {}
+    collapsed_coordinate_mappings = 0
+    for record in records:
+        coordinate = (
+            str(record["chrom"]),
+            int(record["start"]),
+            int(record["end"]),
+        )
+        existing = records_by_coordinate.get(coordinate)
+        if existing is None:
+            records_by_coordinate[coordinate] = record.copy()
+            continue
+        existing_names = str(existing["name"]).split(";")
+        incoming_name = str(record["name"])
+        if incoming_name not in existing_names:
+            existing["name"] = ";".join([*existing_names, incoming_name])
+        collapsed_coordinate_mappings += 1
+    records = list(records_by_coordinate.values())
+
+    warning_parts: list[str] = []
     if missing:
         preview = ", ".join(missing[:10])
         suffix = "" if len(missing) <= 10 else f" and {len(missing) - 10:,} more"
-        warning = (
+        warning_parts.append(
             f"{len(missing):,} of {len(identifiers):,} unique rsIDs were not found in the "
             f"dbSNP build: {preview}{suffix}."
         )
+    if collapsed_coordinate_mappings:
+        warning_parts.append(
+            f"Collapsed {collapsed_coordinate_mappings:,} coordinate-identical dbSNP "
+            "mapping(s); all corresponding rsIDs are retained as aliases."
+        )
+    warning = " ".join(warning_parts) or None
     return NormalizedQuery(
         bed_bytes=_bed_bytes(records),
         records=tuple(records),
@@ -277,8 +308,16 @@ def normalize_uploaded_query(file_name: str, content: bytes) -> NormalizedQuery:
         raise VariantInputError("Only gzip-compressed VCF files are accepted; upload BED-like files uncompressed.")
     if not content.strip():
         raise VariantInputError("The uploaded coordinate file is empty.")
+    normalized_content, changed_count = normalize_bed_chromosome_prefix(content)
+    warning = None
+    if changed_count:
+        warning = (
+            f"PeakSig added the 'chr' prefix to {changed_count:,} chromosome value(s) "
+            "before analysis."
+        )
     return NormalizedQuery(
-        bed_bytes=content,
+        bed_bytes=normalized_content,
         records=tuple(),
         source_format="BED-like",
+        warning=warning,
     )

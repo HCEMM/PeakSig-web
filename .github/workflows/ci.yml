@@ -15,6 +15,9 @@ jobs:
           cache: pip
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements-app.txt
+      - run: python -m pip check
       - run: python -m compileall -q app_v1.py config.py utils.py peaksig views scripts
       - run: python -m unittest discover -s tests -p 'test_validation.py' -v
       - run: python -m unittest discover -s tests -p 'test_figure_export_retry.py' -v
+      - run: python -m unittest discover -s tests -p 'test_tilesig_heatmap.py' -v
+      - run: python -m unittest discover -s tests -p 'test_pattern_clustering.py' -v

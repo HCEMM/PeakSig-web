@@ -17,6 +17,8 @@ from utils import (
     merge_track_metadata,
 )
 from peaksig.ui_grouping import add_bordered_boxplot_points, render_factor_grouping_controls
+from peaksig.plot_styling import apply_black_plot_text
+from peaksig.ui_shell import persistent_file_uploader
 
 
 # ====================================
@@ -32,9 +34,9 @@ def render_tab2(tab_container):
 
         col1, col2 = st.columns(2)
         with col1:
-            file_a = st.file_uploader("Upload File A", type=["bed", "broadPeak", "narrowPeak"], key="t_a")
+            file_a = persistent_file_uploader("Upload File A", type=["bed", "broadPeak", "narrowPeak"], key="t_a")
         with col2:
-            file_b = st.file_uploader("Upload File B", type=["bed", "broadPeak", "narrowPeak"], key="t_b")
+            file_b = persistent_file_uploader("Upload File B", type=["bed", "broadPeak", "narrowPeak"], key="t_b")
 
         sel_db_t = st.selectbox("Select Database", options=list(db_config.keys()), key="t_db")
         min_peaks_t = st.number_input("Filter: Min peaks in Database Track", value=1000, key="t_peak_filt")
@@ -207,7 +209,7 @@ def render_tab2(tab_container):
                         base_cols_g = [plot_label_g, 'broad_organ', 'a_shared', 'b_shared', 'OR', 'Log2OR', 'Pval', 'FDR_qval']
                         cols_to_show_g = [c for c in base_cols_g if c in df_t_g.columns]
                         st.dataframe(df_t_g[cols_to_show_g].sort_values('Pval').style.format(
-                            {'Pval': '{:.2e}', 'FDR_qval': '{:.2e}', 'Log2OR': '{:.4f}', 'OR': '{:.4f}'}), use_container_width=True)
+                            {'Pval': '{:.2e}', 'FDR_qval': '{:.2e}', 'Log2OR': '{:.4f}', 'OR': '{:.4f}'}), width="stretch")
 
                         st.divider()
 
@@ -305,7 +307,11 @@ def render_tab2(tab_container):
                             st.session_state['download_archive']["tab2_p1"]["plot"] = fig_g
 
                             with st.container(height=700):
-                                st.plotly_chart(fig_g, use_container_width=True, key="t2_part1_plot_fast")
+                                st.plotly_chart(
+                                    apply_black_plot_text(fig_g),
+                                    width="stretch",
+                                    key="t2_part1_plot_fast",
+                                )
 
                 except Exception as e:
                     import traceback
@@ -432,7 +438,7 @@ def render_tab2(tab_container):
                         cols_to_show_u = [c for c in base_cols_u if c in df_u.columns]
 
                         st.dataframe(df_u[cols_to_show_u].sort_values('Pval').head(1000).style.format(
-                            {'Pval': '{:.2e}', 'FDR_qval': '{:.2e}', 'Log2OR': '{:.4f}', 'OR': '{:.4f}'}), use_container_width=True)
+                            {'Pval': '{:.2e}', 'FDR_qval': '{:.2e}', 'Log2OR': '{:.4f}', 'OR': '{:.4f}'}), width="stretch")
 
                         stats_u = df_u.groupby(plot_label_u, dropna=False)['track_id'].count()
                         df_t_u = df_u[df_u[plot_label_u].isin(stats_u[stats_u >= min_samp_t].index)]
@@ -528,6 +534,10 @@ def render_tab2(tab_container):
                             st.session_state['download_archive']["tab2_p2"]["plot"] = fig_u
 
                             with st.container(height=700):
-                                st.plotly_chart(fig_u, use_container_width=True, key="t2_part2_plot_fast")
+                                st.plotly_chart(
+                                    apply_black_plot_text(fig_u),
+                                    width="stretch",
+                                    key="t2_part2_plot_fast",
+                                )
                 except Exception as e:
                     st.error(f"UI Error Part 2: {e}")

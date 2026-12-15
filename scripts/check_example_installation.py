@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 
 
@@ -17,23 +18,40 @@ DB_ROOT = Path(
 
 def main() -> int:
     errors = []
-    for binary in (
-        TOOL_ROOT / "target" / "release" / "peaksig",
-        TOOL_ROOT / "target" / "release" / "peaksig_matrix",
+    for key, name, args in (
+        ("PEAKSIG_BINARY", "peaksig", ["--version"]),
+        ("PEAKSIG_MATRIX_BINARY", "peaksig_matrix", ["--help"]),
     ):
+        binary = Path(os.environ.get(key, TOOL_ROOT / "target" / "release" / name)).expanduser().resolve()
         if not binary.is_file() or not os.access(binary, os.X_OK):
             errors.append(f"Missing executable: {binary}")
+            continue
+        try:
+            result = subprocess.run([str(binary), *args], capture_output=True, text=True, timeout=15)
+            if result.returncode:
+                errors.append(f"Could not run executable: {binary}")
+            elif name == "peaksig_matrix" and "--include-track-stats" not in result.stdout + result.stderr:
+                errors.append(f"Rebuild {binary.name}: --include-track-stats is not supported.")
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"Could not run {binary}: {exc}")
 
-    registry_path = DB_ROOT / "database_registry.json"
+    registry_path = Path(os.environ.get("PEAKSIG_DB_REGISTRY", DB_ROOT / "database_registry.json"))
     if not registry_path.is_file():
         errors.append(f"Missing registry: {registry_path}")
         registry = {"databases": []}
     else:
         registry = json.loads(registry_path.read_text(encoding="utf-8"))
 
+    bedxp_override = os.environ.get("PEAKSIG_BEDXP2_DIR")
+    if not registry.get("databases"):
+        errors.append("The registry has no example collections.")
     for entry in registry.get("databases", []):
         for key in ("bedxp2", "tracks", "metadata", "annotation"):
             path = DB_ROOT / entry[key]
+            if key == "bedxp2" and bedxp_override:
+                candidate = Path(bedxp_override).expanduser() / path.name
+                if candidate.is_file():
+                    path = candidate
             if not path.is_file() or path.stat().st_size == 0:
                 errors.append(f"{entry['id']} is missing {key}: {path}")
 

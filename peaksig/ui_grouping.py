@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 import hashlib
 from itertools import combinations
 
@@ -16,7 +17,13 @@ from config import database_defaults, database_id
 from scipy.stats import mannwhitneyu
 
 from peaksig.heatmap_rendering import heatmap_cell_count, render_adaptive_heatmap
-from peaksig.ui_shell import get_active_color_scheme
+from peaksig.plot_styling import apply_black_plot_text
+from peaksig.ui_shell import (
+    create_refinement_panels,
+    get_active_color_scheme,
+    render_boxplot_controls,
+    render_minimum_boxplot_samples,
+)
 
 
 GROUPING_CANDIDATES = (
@@ -200,6 +207,7 @@ def render_responsive_plotly_chart(
     must not collapse a one- or few-row enrichment plot below its normal
     compact figure height.
     """
+    apply_black_plot_text(figure)
     if heatmap_cell_count(figure) > 1_000_000:
         render_adaptive_heatmap(figure, key=key)
         return
@@ -234,9 +242,9 @@ def render_responsive_plotly_chart(
             unsafe_allow_html=True,
         )
         with st.container(key=viewport_key):
-            st.plotly_chart(figure, use_container_width=True, key=key)
+            st.plotly_chart(figure, width="stretch", key=key)
     else:
-        st.plotly_chart(figure, use_container_width=True, key=key)
+        st.plotly_chart(figure, width="stretch", key=key)
 
 
 def render_factor_grouping_controls(
@@ -247,6 +255,8 @@ def render_factor_grouping_controls(
     prefer_broad_organ: bool = False,
     database_name: str | None = None,
     return_selection: bool = False,
+    primary_columns=None,
+    annotation_filter_panel=None,
 ):
     """Render consistent factor, annotation, and organ/tissue-value filters.
 
@@ -269,7 +279,7 @@ def render_factor_grouping_controls(
         return result, default_label
 
     grouping_columns = available_grouping_columns(result)
-    first, second = st.columns(2)
+    first, second = primary_columns if primary_columns is not None else st.columns(2)
     factor_values = _usable_values(result[factor_col])
     factor_options = ["ALL Factors"] + factor_values
     subtype_col = find_column(result, "Subtype")
@@ -331,11 +341,12 @@ def render_factor_grouping_controls(
     if selected_factor != "ALL Factors":
         result = result[result[factor_col].astype("string").str.strip() == selected_factor].copy()
 
-    filter_selection = render_grouping_annotation_filter(
-        result,
-        key_prefix=f"{key_prefix}_group_filter::{state_suffix}",
-        factor_value=selected_factor,
-    )
+    with annotation_filter_panel if annotation_filter_panel is not None else nullcontext():
+        filter_selection = render_grouping_annotation_filter(
+            result,
+            key_prefix=f"{key_prefix}_group_filter::{state_suffix}",
+            factor_value=selected_factor,
+        )
 
     if filter_selection and filter_selection["values"]:
         filter_column = find_column(result, str(filter_selection["column"]))
@@ -360,6 +371,45 @@ def render_factor_grouping_controls(
     if return_selection:
         return result, selected_group, selection
     return result, selected_group
+
+
+def render_cluster_enrichment_refinement(
+    frame: pd.DataFrame,
+    *,
+    grouping_key: str,
+    boxplot_key: str,
+    metric_key: str,
+    top_groups_key: str,
+    default_label: str,
+    database_name: str,
+):
+    """Draw one row of primary controls above the optional refinement panels."""
+    factor_col = find_column(frame, "Factor")
+    has_factor = factor_col is not None and bool(_usable_values(frame[factor_col]))
+    columns = st.columns([1.5, 1.5, 1.2, 1.1] if has_factor else 2, gap="small")
+    top_groups = columns[-2].number_input(
+        "Top Factors/Groups", min_value=1, max_value=500, value=25, step=1,
+        key=top_groups_key,
+        help="Limit the number of ranked categories shown. Each boxplot retains all tracks in its category.",
+    )
+    min_samples = render_minimum_boxplot_samples(
+        key_prefix=boxplot_key, container=columns[-1], database_name=database_name,
+    )
+    annotation_panel, plot_col = create_refinement_panels(
+        key_prefix=boxplot_key,
+        show_annotation_filters=has_factor and bool(available_grouping_columns(frame)),
+    )
+    filtered, label, selection = render_factor_grouping_controls(
+        frame, key_prefix=grouping_key, default_label=default_label,
+        database_name=database_name, prefer_broad_organ="ENCODE" in str(database_name).upper(),
+        return_selection=True, primary_columns=columns[:2] if has_factor else None,
+        annotation_filter_panel=annotation_panel,
+    )
+    with plot_col:
+        metric, metric_column = render_boxplot_controls(
+            key_prefix=boxplot_key, metric_key=metric_key, expander_key=f"{boxplot_key}_plot_settings",
+        )
+    return filtered, label, selection, top_groups, min_samples, metric, metric_column
 
 
 def add_bordered_boxplot_points(

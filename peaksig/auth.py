@@ -63,7 +63,7 @@ def render_login_gate() -> bool:
         submitted = st.form_submit_button(
             "Log in",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         )
 
     if submitted:
@@ -84,7 +84,7 @@ def render_logout_control() -> None:
     """Provide a compact logout action in the authenticated sidebar."""
     with st.sidebar:
         st.divider()
-        if st.button("Log out", key="_peaksig_logout", use_container_width=True):
+        if st.button("Log out", key="_peaksig_logout", width="stretch"):
             st.session_state[AUTHENTICATED_KEY] = False
             st.session_state.pop(AUTHENTICATED_USER_KEY, None)
             st.rerun()

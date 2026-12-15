@@ -10,6 +10,7 @@ import plotly.express as px
 
 from config import db_config
 from peaksig.ui_databases import render_database_selector
+from peaksig.usage_metrics import UsageRun
 from peaksig.ui_grouping import (
     categorical_plot_height,
     find_column,
@@ -36,6 +37,8 @@ LOCUS_CANCER_COLORS = {
     "Non-cancer": "#3B82C4",
     "Unannotated": "#9CA3AF",
 }
+LOCUS_AXIS_TICK_FONT_SIZE = 17
+LOCUS_AXIS_TITLE_FONT_SIZE = 19
 
 
 def locus_split_color_map(split_choice: str) -> dict[str, str] | None:
@@ -43,21 +46,18 @@ def locus_split_color_map(split_choice: str) -> dict[str, str] | None:
     return LOCUS_CANCER_COLORS if split_choice == "Cancer status" else None
 
 
-def add_locus_mirrored_x_axis(figure):
-    """Show the quantitative x-axis on both the bottom and top of a locus plot."""
-    figure.update_xaxes(side="bottom", showline=True, ticks="outside")
-    figure.update_layout(
-        xaxis2=dict(
-            overlaying="x",
-            matches="x",
-            side="top",
-            anchor="y",
-            showgrid=False,
-            zeroline=False,
-            showline=True,
-            ticks="outside",
-            showticklabels=True,
-        )
+def move_locus_x_axis_to_top(figure):
+    """Show the quantitative x-axis title and tick labels above a locus plot."""
+    figure.update_xaxes(
+        side="top",
+        showline=True,
+        ticks="outside",
+        tickfont=dict(size=LOCUS_AXIS_TICK_FONT_SIZE),
+        title_font=dict(size=LOCUS_AXIS_TITLE_FONT_SIZE),
+    )
+    figure.update_yaxes(
+        tickfont=dict(size=LOCUS_AXIS_TICK_FONT_SIZE),
+        title_font=dict(size=LOCUS_AXIS_TITLE_FONT_SIZE),
     )
     return figure
 
@@ -279,7 +279,7 @@ def render_tab7(tab_container, show_header=True):
 
                     with g_col3:
                         st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
-                        if st.button("Fetch Coordinates", use_container_width=True, key="sl_fetch_gene"):
+                        if st.button("Fetch Coordinates", width="stretch", key="sl_fetch_gene"):
                             if gene_query:
                                 gene_idx = get_gtf_gene_index()
                                 if gene_query in gene_idx:
@@ -296,14 +296,14 @@ def render_tab7(tab_container, show_header=True):
 
                 # Interactive Navigation Buttons
                 nav1, nav2, nav3, nav4 = st.columns(4)
-                nav1.button("⬅️ Pan Left (50%)", on_click=shift_coord, args=('left',), use_container_width=True)
-                nav2.button("➡️ Pan Right (50%)", on_click=shift_coord, args=('right',), use_container_width=True)
-                nav3.button("🔍 Zoom In (25%)", on_click=shift_coord, args=('zoom_in',), use_container_width=True)
-                nav4.button("🔭 Zoom Out (50%)", on_click=shift_coord, args=('zoom_out',), use_container_width=True)
+                nav1.button("⬅️ Pan Left (50%)", on_click=shift_coord, args=('left',), width="stretch")
+                nav2.button("➡️ Pan Right (50%)", on_click=shift_coord, args=('right',), width="stretch")
+                nav3.button("🔍 Zoom In (25%)", on_click=shift_coord, args=('zoom_in',), width="stretch")
+                nav4.button("🔭 Zoom Out (50%)", on_click=shift_coord, args=('zoom_out',), width="stretch")
                 run_search = st.button(
                     "🚀 Search Locus",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                 )
             render_example_banner("sl_example_id")
 
@@ -345,6 +345,7 @@ def render_tab7(tab_container, show_header=True):
                 elif (end - start) > 5_000_000:
                     st.error(f"🚨 Window too large ({(end - start) / 1e6:.1f} Mb). Maximum permitted window is 5 Mb.")
                 else:
+                    usage_run = UsageRun("single_locus")
                     try:
                         t0_sl = time.time()
                         pbar = st.progress(0, text=f"Querying {chrom}:{start:,}-{end:,}...")
@@ -393,6 +394,7 @@ def render_tab7(tab_container, show_header=True):
                                 )
                                 st.session_state['sl_executed'] = False
                                 st.session_state['sl_res_master'] = None
+                                usage_run.finish(succeeded=True)
                                 return
 
                             df_merged['Exact Track Hits'] = df_merged['exact_overlap_query_peaks'].fillna(0).astype(int)
@@ -409,10 +411,13 @@ def render_tab7(tab_container, show_header=True):
                             pbar.progress(100, text="Complete!")
                             time.sleep(0.3)
                             pbar.empty()
+                        usage_run.finish(succeeded=True)
 
                     except subprocess.CalledProcessError as e:
+                        usage_run.fail(e)
                         st.error(f"🚨 Rust Backend Crashed!\n**Error:** {e.stderr}")
                     except Exception as e:
+                        usage_run.fail(e)
                         st.error(f"🚨 Pipeline Error: {e}")
 
         # =========================================================================
@@ -565,7 +570,7 @@ def render_tab7(tab_container, show_header=True):
                         legend_title_text="Subgroup",
                         margin=dict(l=150, r=30, t=70, b=40),
                     )
-                    fig_freq = add_locus_mirrored_x_axis(fig_freq)
+                    fig_freq = move_locus_x_axis_to_top(fig_freq)
                     st.session_state['download_archive']["tab7"]["plot_consistency"] = fig_freq
                     render_responsive_plotly_chart(fig_freq, key="t7_plot_consistency")
                     render_plotly_figure_downloads(
@@ -618,7 +623,7 @@ def render_tab7(tab_container, show_header=True):
                         legend_title_text="Subgroup",
                         margin=dict(l=150, r=30, t=70, b=40),
                     )
-                    fig_counts = add_locus_mirrored_x_axis(fig_counts)
+                    fig_counts = move_locus_x_axis_to_top(fig_counts)
                     st.session_state['download_archive']["tab7"]["plot_counts"] = fig_counts
                     render_responsive_plotly_chart(fig_counts, key="t7_plot_counts")
                     render_plotly_figure_downloads(
@@ -669,9 +674,7 @@ def render_tab7(tab_container, show_header=True):
                         yaxis={'autorange': True, 'showgrid': False},
                         font=dict(size=14), margin=dict(l=150, t=70)
                     )
-                    fig_jacc = add_locus_mirrored_x_axis(fig_jacc)
-                    fig_jacc.update_xaxes(tickfont=dict(size=14), title_font=dict(size=16))
-                    fig_jacc.update_yaxes(tickfont=dict(size=14), title_font=dict(size=16))
+                    fig_jacc = move_locus_x_axis_to_top(fig_jacc)
 
                     if len(ord_jaccard) < 60:
                         for i in range(len(ord_jaccard) - 1):
@@ -733,7 +736,7 @@ def render_tab7(tab_container, show_header=True):
                     file_name="PeakSig_locus_annotated_overlaps.csv",
                     mime="text/csv",
                     key="t7_download_annotated_overlap_table",
-                    use_container_width=True,
+                    width="stretch",
                     help="Download every overlap statistic together with the available track metadata and annotations.",
                 )
 
@@ -755,7 +758,7 @@ def render_tab7(tab_container, show_header=True):
                 }
                 st.dataframe(
                     locus_output_table.style.format(locus_formatters, na_rep="-"),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 

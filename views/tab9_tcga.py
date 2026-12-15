@@ -14,11 +14,47 @@ from lifelines.statistics import logrank_test
 
 from utils import add_fdr_qvalues
 from config import application_resource_path
+from peaksig.plot_styling import apply_black_plot_text
 from peaksig.ui_shell import render_plotly_figure_downloads
+from peaksig.usage_metrics import UsageRun
 
 
 TCGA_EXPRESSION_PATH = application_resource_path("tcga_expression")
 TCGA_SURVIVAL_PATH = application_resource_path("tcga_survival")
+
+TCGA_CLINICAL_TITLE_FONT_SIZE = 20
+TCGA_CLINICAL_AXIS_TITLE_FONT_SIZE = 18
+TCGA_CLINICAL_TICK_FONT_SIZE = 16
+TCGA_CLINICAL_LEGEND_FONT_SIZE = 14
+TCGA_CLINICAL_ANNOTATION_FONT_SIZE = 14
+
+
+def _style_clinical_prognostic_figure(fig):
+    """Apply readable, consistent typography to TCGA prognostic plots."""
+    fig.update_layout(
+        font=dict(size=TCGA_CLINICAL_TICK_FONT_SIZE),
+        title_font=dict(size=TCGA_CLINICAL_TITLE_FONT_SIZE),
+        legend=dict(
+            font=dict(size=TCGA_CLINICAL_LEGEND_FONT_SIZE),
+            title_font=dict(size=TCGA_CLINICAL_LEGEND_FONT_SIZE),
+        ),
+    )
+    fig.update_xaxes(
+        tickfont=dict(size=TCGA_CLINICAL_TICK_FONT_SIZE),
+        title_font=dict(size=TCGA_CLINICAL_AXIS_TITLE_FONT_SIZE),
+    )
+    fig.update_yaxes(
+        tickfont=dict(size=TCGA_CLINICAL_TICK_FONT_SIZE),
+        title_font=dict(size=TCGA_CLINICAL_AXIS_TITLE_FONT_SIZE),
+    )
+    for annotation in fig.layout.annotations or ():
+        annotation.font = annotation.font or {}
+        annotation.font.size = TCGA_CLINICAL_ANNOTATION_FONT_SIZE
+    for trace in fig.data:
+        if getattr(trace, "mode", None) == "text":
+            trace.textfont = trace.textfont or {}
+            trace.textfont.size = TCGA_CLINICAL_ANNOTATION_FONT_SIZE
+    return fig
 
 
 @st.cache_resource(show_spinner=False)
@@ -123,14 +159,16 @@ def render_tab9(tab_container, show_header=True):
         else:
             st.subheader("🔍 Instant Gene Lookup Engine")
 
-            if "t9_persistent_search_str" not in st.session_state:
-                st.session_state["t9_persistent_search_str"] = "ASCL1"
+            if "t9_gene_text_search" not in st.session_state:
+                st.session_state["t9_gene_text_search"] = st.session_state.pop(
+                    "t9_persistent_search_str",
+                    "ASCL1",
+                )
 
             available_tcga_cohorts = get_cached_tcga_cohorts()
             gene_input_col, cohort_input_col = st.columns([1, 1.6])
             search_input = gene_input_col.text_input(
                 "Type a HUGO Gene Symbol (e.g., ASCL1, NEUROD1, MYC):",
-                value=st.session_state["t9_persistent_search_str"],
                 key="t9_gene_text_search",
                 help="Enter a HUGO gene symbol to inspect its expression across TCGA cohorts."
             ).strip().upper()
@@ -145,7 +183,6 @@ def render_tab9(tab_container, show_header=True):
                 ),
             )
 
-            st.session_state["t9_persistent_search_str"] = search_input
             search_gene = None
 
             if search_input:
@@ -391,14 +428,15 @@ def render_tab9(tab_container, show_header=True):
                                     tickvals=list(range(len(x_order))),
                                     ticktext=x_order,
                                     tickangle=-45,
-                                    showgrid=False
+                                    showgrid=False,
+                                    range=[-0.5, len(x_order) - 0.5],
                                 ),
                                 yaxis=dict(
                                     title=f"{search_gene} log2(CPM + 1)",
                                     showgrid=True,
                                     gridcolor="rgba(128, 128, 128, 0.08)",
                                     range=[
-                                        expression_min - (0.03 * expression_span),
+                                        0 if expression_min >= 0 else expression_min,
                                         expression_max + (0.12 * expression_span),
                                     ],
                                 ),
@@ -431,8 +469,10 @@ def render_tab9(tab_container, show_header=True):
 
                     with st.container(height=670):
                         st.plotly_chart(
-                            st.session_state['download_archive']["tab9"]["pancancer_plot"],
-                            use_container_width=True,
+                            apply_black_plot_text(
+                                st.session_state['download_archive']["tab9"]["pancancer_plot"]
+                            ),
+                            width="stretch",
                             key="t9_gepia_canvas"
                         )
 
@@ -523,8 +563,12 @@ def render_tab9(tab_container, show_header=True):
                                 "[https://survsig.hcemm.eu/](https://survsig.hcemm.eu/)"
                             )
                             if run_km_analysis:
-                                with st.spinner(
-                                        f"Calculating {survival_metric.split(' ')[0]} survival curves for {selected_cohort}..."):
+                                with (
+                                    st.spinner(
+                                        f"Calculating {survival_metric.split(' ')[0]} survival curves for {selected_cohort}..."
+                                    ),
+                                    UsageRun("tcga") as usage_run,
+                                ):
                                     cohort_expr = tumor_df[tumor_df['Cohort'] == selected_cohort]
                                     merged_df = cohort_expr.join(
                                         clinical_df[[time_col, event_col]],
@@ -534,6 +578,7 @@ def render_tab9(tab_container, show_header=True):
                                     merged_df = merged_df.dropna(subset=[time_col, event_col, 'Expression'])
 
                                     if len(merged_df) < 10:
+                                        usage_run.skip()
                                         st.error(
                                             f"🚨 Not enough overlapping patients with survival data in {selected_cohort} (n={len(merged_df)}).")
                                     else:
@@ -584,6 +629,7 @@ def render_tab9(tab_container, show_header=True):
                                         group_low = km_analysis_df[km_analysis_df['Group'] == 'Low']
 
                                         if len(group_high) == 0 or len(group_low) == 0:
+                                            usage_run.skip()
                                             st.warning("⚠️ Stratification resulted in empty groups.")
                                         else:
                                             kmf_high = KaplanMeierFitter()
@@ -652,7 +698,10 @@ def render_tab9(tab_container, show_header=True):
                                                     y=cutoff, line_dash="dash", line_color="#D62728", line_width=1.5,
                                                     annotation_text="Q75" if stratification != "Median Split" else "Median",
                                                     annotation_position="top left",
-                                                    annotation_font=dict(size=10, color="#D62728")
+                                                    annotation_font=dict(
+                                                        size=TCGA_CLINICAL_ANNOTATION_FONT_SIZE,
+                                                        color="#D62728",
+                                                    )
                                                 )
                                             if cutoff_low is not None:
                                                 fig_expr.add_hline(
@@ -660,7 +709,10 @@ def render_tab9(tab_container, show_header=True):
                                                     line_width=1.5,
                                                     annotation_text="Q25",
                                                     annotation_position="bottom left",
-                                                    annotation_font=dict(size=10, color="#1F77B4")
+                                                    annotation_font=dict(
+                                                        size=TCGA_CLINICAL_ANNOTATION_FONT_SIZE,
+                                                        color="#1F77B4",
+                                                    )
                                                 )
 
                                             fig_expr.update_layout(
@@ -771,6 +823,9 @@ def render_tab9(tab_container, show_header=True):
                                             fig_surv.update_xaxes(title_text="Time (Months)", tickvals=time_ticks,
                                                                   row=2, col=1)
 
+                                            _style_clinical_prognostic_figure(fig_expr)
+                                            _style_clinical_prognostic_figure(fig_surv)
+
                                             # Save to session_state and isolated download archive keys
                                             st.session_state['t9_km_expr_fig'] = fig_expr
                                             st.session_state['t9_km_surv_fig'] = fig_surv
@@ -784,13 +839,13 @@ def render_tab9(tab_container, show_header=True):
                             if st.session_state.get('t9_km_surv_fig') is not None:
                                 col_plot1, col_plot2 = st.columns([1, 2])
                                 col_plot1.plotly_chart(
-                                    st.session_state['t9_km_expr_fig'],
-                                    use_container_width=True,
+                                    apply_black_plot_text(st.session_state['t9_km_expr_fig']),
+                                    width="stretch",
                                     key="t9_expr_profile"
                                 )
                                 col_plot2.plotly_chart(
-                                    st.session_state['t9_km_surv_fig'],
-                                    use_container_width=True,
+                                    apply_black_plot_text(st.session_state['t9_km_surv_fig']),
+                                    width="stretch",
                                     key="t9_km_risk_plot"
                                 )
 

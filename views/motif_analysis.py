@@ -10,7 +10,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from peaksig.heatmap_rendering import render_adaptive_heatmap
-from peaksig.ui_shell import render_plotly_figure_downloads
+from peaksig.plot_styling import apply_black_plot_text
+from peaksig.ui_shell import persistent_file_uploader, render_plotly_figure_downloads
 
 from peaksig.motif_plotting import (
     clustered_order,
@@ -316,14 +317,16 @@ def _render_occurrence(
     cols = st.columns(2)
     cols[0].download_button("Download displayed matrix", ordered.to_csv().encode(), "motif_occurrence_matrix.csv", "text/csv", key="t8_motif_occ_matrix_dl")
     cols[1].download_button("Download motif positions", result.positions.to_csv(sep="\t", index=False).encode(), "motif_positions.bed", "text/tab-separated-values", key="t8_motif_occ_bed_dl")
+    figure_export_col, bundle_export_col = st.columns(2)
     render_plotly_figure_downloads(
         figure,
         file_stem="motif_occurrence_heatmap",
         key_prefix="t8_motif_occurrence_heatmap",
         width=1600,
         height=900,
+        container=figure_export_col,
     )
-    st.download_button(
+    bundle_export_col.download_button(
         "Download complete motif scan bundle",
         _zip_tables(
             {
@@ -434,14 +437,14 @@ def _render_enrichment(
             cols = st.columns(2)
             ratio = int(cols[0].number_input("Controls per target", 2, 5, 3, 1, key=f"{prefix}_bg_ratio", help="Number of matched background regions generated for each target interval."))
             tolerance = float(cols[1].number_input("GC tolerance", 0.01, 0.20, 0.05, 0.01, key=f"{prefix}_bg_gc_tol", help="Maximum allowed GC-fraction difference between target and matched controls."))
-            blacklist_upload = st.file_uploader(
+            blacklist_upload = persistent_file_uploader(
                 "Optional exclusion/blacklist BED",
                 type=["bed", "narrowPeak", "broadPeak", "txt", "tsv"],
                 key=f"{prefix}_blacklist_upload",
                 help="Optional regions excluded while generating matched genomic controls.",
             )
         else:
-            background_upload = st.file_uploader(
+            background_upload = persistent_file_uploader(
                 "Background BED",
                 type=["bed", "narrowPeak", "broadPeak", "txt", "tsv"],
                 key=f"{prefix}_bg_upload",
@@ -530,20 +533,22 @@ def _render_enrichment(
         zmax=1,
         colorbar_title="Positive fraction",
     )
-    st.plotly_chart(fraction_figure, use_container_width=True)
+    st.plotly_chart(apply_black_plot_text(fraction_figure), width="stretch")
     continuous = bool(st.session_state.get(f"{prefix}_continuous"))
     enrichment_figure = make_enrichment_bar(results, continuous=continuous)
-    st.plotly_chart(enrichment_figure, use_container_width=True)
-    st.dataframe(results, use_container_width=True, hide_index=True)
+    st.plotly_chart(apply_black_plot_text(enrichment_figure), width="stretch")
+    st.dataframe(results, width="stretch", hide_index=True)
     cols = st.columns(2)
     cols[0].download_button("Download enrichment results", results.to_csv(index=False).encode(), "motif_enrichment.csv", "text/csv", key=f"{prefix}_results_dl")
     cols[1].download_button("Download group fractions", ordered_fractions.to_csv().encode(), "motif_group_fractions.csv", "text/csv", key=f"{prefix}_fraction_dl")
+    fraction_export_col, enrichment_export_col = st.columns(2)
     render_plotly_figure_downloads(
         fraction_figure,
         file_stem="motif_group_fractions",
         key_prefix=f"{prefix}_fraction_figure",
         width=1600,
         height=900,
+        container=fraction_export_col,
     )
     render_plotly_figure_downloads(
         enrichment_figure,
@@ -551,13 +556,14 @@ def _render_enrichment(
         key_prefix=f"{prefix}_enrichment_figure",
         width=1600,
         height=900,
+        container=enrichment_export_col,
     )
     background_bed = st.session_state.get(f"{prefix}_background_bed")
     if background_bed:
         st.download_button("Download generated/used background BED", background_bed, "motif_background.bed", "text/tab-separated-values", key=f"{prefix}_bg_dl")
         quality = st.session_state.get(f"{prefix}_background_quality")
         if quality is not None and not quality.empty:
-            st.dataframe(quality.describe().T, use_container_width=True)
+            st.dataframe(quality.describe().T, width="stretch")
 
 
 def _render_variants(motif_ids: list[str], fasta_path: str) -> None:
@@ -617,14 +623,16 @@ def _render_variants(motif_ids: list[str], fasta_path: str) -> None:
     cols = st.columns(2)
     cols[0].download_button("Download displayed matrix", ordered.to_csv().encode(), "variant_motif_matrix.csv", "text/csv", key="t8_motif_var_matrix_dl")
     cols[1].download_button("Download complete scores", result.scores.to_csv(index=False).encode(), "variant_motif_scores.csv", "text/csv", key="t8_motif_var_scores_dl")
+    figure_export_col, bundle_export_col = st.columns(2)
     render_plotly_figure_downloads(
         figure,
         file_stem="variant_motif_heatmap",
         key_prefix="t8_variant_motif_heatmap",
         width=1600,
         height=900,
+        container=figure_export_col,
     )
-    st.download_button(
+    bundle_export_col.download_button(
         "Download complete variant motif bundle",
         _zip_tables(
             {
@@ -639,7 +647,7 @@ def _render_variants(motif_ids: list[str], fasta_path: str) -> None:
         "application/zip",
         key="t8_motif_var_bundle_dl",
     )
-    st.dataframe(result.scores, use_container_width=True, hide_index=True)
+    st.dataframe(result.scores, width="stretch", hide_index=True)
     if result.settings.get("invalid_variants"):
         st.warning(f"Skipped {len(result.settings['invalid_variants'])} invalid variants. See analysis settings for details.")
     with st.expander("Analysis settings and invalid variants"):

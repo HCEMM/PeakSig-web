@@ -6,11 +6,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from zipfile import BadZipFile
 
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -73,7 +76,17 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def make_registry(collection_ids: list[str]) -> dict:
+def build_signature(source: Path, builder: Path, chrom_sizes: Path, beds: list[Path]) -> str:
+    digest = hashlib.sha256()
+    pairing = source / "bed_manifest.csv"
+    manifest = [pairing] if pairing.is_file() else []
+    for path in (builder, chrom_sizes, source / "bed_files.txt", *manifest, *beds):
+        digest.update(bytes.fromhex(sha256(path)))
+    return digest.hexdigest()
+
+
+def make_registry(collection_ids: list[str], output: Path) -> dict:
+    motif_dir = os.path.relpath(APP_ROOT / "assets" / "motifs", output)
     entries = []
     for collection_id in collection_ids:
         spec = COLLECTIONS[collection_id]
@@ -106,8 +119,8 @@ def make_registry(collection_ids: list[str]) -> dict:
             }
         },
         "application_resources": {
-            "motif_jaspar": "../../assets/motifs/JASPAR2024_CORE_vertebrates_non-redundant.jaspar",
-            "motif_meme": "../../assets/motifs/JASPAR2024_CORE_vertebrates_non-redundant.meme",
+            "motif_jaspar": f"{motif_dir}/JASPAR2024_CORE_vertebrates_non-redundant.jaspar",
+            "motif_meme": f"{motif_dir}/JASPAR2024_CORE_vertebrates_non-redundant.meme",
             "tcga_expression": "auxillary/OPTIONAL_TCGA_expression.parquet",
             "tcga_survival": "auxillary/OPTIONAL_TCGA_survival.tsv",
         },
@@ -120,19 +133,19 @@ def main() -> int:
     parser.add_argument(
         "--example-root",
         type=Path,
-        default=APP_ROOT.parent / "example_database",
-        help="Folder containing the exported example BED collections.",
+        default=Path(os.environ.get("PEAKSIG_EXAMPLE_DATABASE", APP_ROOT.parent / "example_database")),
+        help="Folder containing the Zenodo ZIPs or extracted example BED collections.",
     )
     parser.add_argument(
         "--tool-root",
         type=Path,
-        default=APP_ROOT.parent / "peaksig_tool",
+        default=Path(os.environ.get("PEAKSIG_TOOL_DIR", APP_ROOT.parent / "peaksig_tool")),
         help="PeakSig command-line repository containing scripts/build_bedxp2.py.",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=APP_ROOT / "example_runtime" / "databases",
+        default=Path(os.environ.get("PEAKSIG_DB_DIR", APP_ROOT / "example_runtime" / "databases")),
         help="Generated website database directory.",
     )
     parser.add_argument(
@@ -154,11 +167,15 @@ def main() -> int:
     tool_root = args.tool_root.expanduser().resolve()
     output = args.output.expanduser().resolve()
     builder = tool_root / "scripts" / "build_bedxp2.py"
-    chrom_sizes = tool_root / "examples" / "hg38.fa.sizes"
     if not builder.is_file():
         parser.error(f"PeakSig BEDXP2 builder not found: {builder}")
-    if not chrom_sizes.is_file():
-        parser.error(f"hg38 chromosome sizes not found: {chrom_sizes}")
+    if not builder.with_name("example_inputs.py").is_file() or not (
+        tool_root / "examples" / "hg38.main.chromsizes"
+    ).is_file():
+        parser.error("Update the PeakSig tool checkout: Zenodo example helpers or hg38.main.chromsizes are missing.")
+    sys.path.insert(0, str(builder.parent))
+    from example_inputs import collection_dir, example_chromsizes, input_files
+    chrom_sizes = example_chromsizes()
 
     bedxp_dir = output / "bedxp"
     export_dir = output / "database_track_exports"
@@ -171,50 +188,75 @@ def main() -> int:
     if gene_index.is_file():
         shutil.copy2(gene_index, aux_dir / gene_index.name)
 
+    manifest_path = output / "build_manifest.json"
+    previous = {}
+    if manifest_path.is_file():
+        try:
+            previous = {
+                entry["id"]: entry
+                for entry in json.loads(manifest_path.read_text(encoding="utf-8"))["collections"]
+            }
+        except (ValueError, KeyError, TypeError):
+            pass  # An invalid or old manifest cannot establish freshness.
     manifest_entries = []
     for collection_id in args.collections:
-        source = example_root / collection_id
-        if not source.is_dir():
-            parser.error(f"Example collection not found: {source}")
-        for kind in ("tracks", "metadata", "annotation"):
-            source_table = source / f"{kind}.csv"
-            if not source_table.is_file():
-                parser.error(f"Required example table not found: {source_table}")
-            shutil.copy2(source_table, export_dir / f"{collection_id}.{kind}.csv")
-
+        try:
+            source = collection_dir(example_root, collection_id, output / ".datasets")
+            beds = input_files(source)
+            example_chromsizes(source)
+        except (OSError, ValueError, BadZipFile) as exc:
+            parser.error(str(exc))
         index_path = bedxp_dir / f"{collection_id}.500bp.bedxp2"
-        if not args.registry_only and (args.force or not index_path.is_file()):
-            command = [
-                sys.executable,
-                str(builder),
-                "--bed-list",
-                "bed_files.txt",
-                "--chromsizes",
-                str(chrom_sizes),
-                "--bin-size",
-                "500",
-                "--threads",
-                str(max(1, args.threads)),
-                "--out",
-                str(index_path),
-            ]
-            print(f"[PeakSig] Building {collection_id}...")
-            subprocess.run(command, cwd=source, check=True)
+        signature = build_signature(source, builder, chrom_sizes, beds)
+        saved = previous.get(collection_id, {})
+        index_sha = sha256(index_path) if index_path.is_file() else None
+        is_current = (
+            index_sha is not None
+            and index_sha == saved.get("bedxp2_sha256")
+            and signature == saved.get("input_sha256")
+        )
+        if not args.registry_only:
+            if args.force or not is_current:
+                # Write to the same filesystem and publish only a completed index.
+                with tempfile.TemporaryDirectory(prefix=f".{collection_id}.", dir=bedxp_dir) as temp:
+                    pending = Path(temp) / index_path.name
+                    command = [
+                        sys.executable, str(builder),
+                        "--bed-list", "bed_files.txt",
+                        "--chromsizes", str(chrom_sizes),
+                        "--bin-size", "500",
+                        "--threads", str(max(1, args.threads)),
+                        "--out", str(pending),
+                    ]
+                    if (source / "bed_manifest.csv").is_file():
+                        command.extend(["--bed-manifest", "bed_manifest.csv"])
+                    print(f"[PeakSig] Building {collection_id}...", flush=True)
+                    subprocess.run(command, cwd=source, check=True)
+                    pending.replace(index_path)
+                index_sha = sha256(index_path)
+                is_current = True
+            else:
+                print(f"[PeakSig] Reusing {collection_id} (inputs and index verified).", flush=True)
+        for kind in ("tracks", "metadata", "annotation"):
+            shutil.copy2(source / f"{kind}.csv", export_dir / f"{collection_id}.{kind}.csv")
 
         manifest_entries.append(
             {
                 "id": collection_id,
                 "source": str(source),
                 "bedxp2": str(index_path),
-                "bedxp2_sha256": sha256(index_path) if index_path.is_file() else None,
+                "bedxp2_sha256": index_sha,
+                "input_sha256": signature if is_current else None,
+                "chrom_sizes_sha256": sha256(chrom_sizes),
+                "track_count": len(beds),
             }
         )
 
     registry_path = output / "database_registry.json"
     registry_path.write_text(
-        json.dumps(make_registry(args.collections), indent=2) + "\n", encoding="utf-8"
+        json.dumps(make_registry(args.collections, output), indent=2) + "\n", encoding="utf-8"
     )
-    (output / "build_manifest.json").write_text(
+    manifest_path.write_text(
         json.dumps(
             {
                 "created_at": datetime.now(timezone.utc).isoformat(),

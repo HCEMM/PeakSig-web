@@ -1,6 +1,8 @@
 # =========================================================================
 # --- MAIN STREAMLIT APPLICATION (PEAKSIG ENRICHMENT) ---
 # =========================================================================
+from pathlib import Path
+
 import streamlit as st
 
 from config import db_config_by_id
@@ -20,6 +22,7 @@ from views.tab6_liftover import render_tab6
 from views.tab7_single_locus import render_tab7
 from views.tab8_gwas import render_tab8
 from views.tab9_tcga import render_tab9
+from views.rsid_converter import render_rsid_converter
 from views.manual import render_manual
 from views.info_help import render_info_help
 from views.landing import render_landing
@@ -27,6 +30,7 @@ from views.landing import render_landing
 
 st.set_page_config(
     page_title="PeakSig Enrichment",
+    page_icon=Path(__file__).resolve().parent / "assets" / "branding" / "peaksig-logo-mark.svg",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -92,7 +96,9 @@ active_route = render_workflow_sidebar()
 restore_workflow_state(active_route)
 migrate_legacy_database_names()
 render_workflow_header(active_route)
-workflow_container = st.container()
+workflow_container = st.container(
+    gap="xsmall" if active_route in {"region_enrichment", "multi_sample", "pseudobulk"} else "small",
+)
 workflow_renderers = {
     "home": render_landing,
     "region_enrichment": render_tab1,
@@ -102,6 +108,7 @@ workflow_renderers = {
     "pseudobulk": render_tab4,
     "gwas": render_tab8,
     "liftover": render_tab6,
+    "rsid_converter": render_rsid_converter,
     "tcga": render_tab9,
     "manual": render_manual,
     "info_help": render_info_help,

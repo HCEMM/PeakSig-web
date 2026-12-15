@@ -1,4 +1,5 @@
 .DS_Store
+.Rhistory
 .venv/
 __pycache__/
 *.py[cod]
@@ -7,5 +8,6 @@ __pycache__/
 example_runtime/databases/bedxp/
 example_runtime/databases/database_track_exports/
 example_runtime/databases/auxillary/
+example_runtime/databases/.datasets/
 example_runtime/databases/build_manifest.json
 results/

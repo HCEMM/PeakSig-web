@@ -20,6 +20,7 @@ from utils import (
     run_peaksig,
 )
 from peaksig.ui_databases import render_database_selector
+from peaksig.usage_metrics import UsageRun
 from peaksig.ui_grouping import (
     add_bordered_boxplot_points,
     available_grouping_columns,
@@ -31,6 +32,7 @@ from peaksig.ui_grouping import (
     render_responsive_plotly_chart,
 )
 from peaksig.ui_shell import (
+    create_refinement_panels,
     persistent_file_uploader,
     render_boxplot_controls,
     render_minimum_boxplot_samples,
@@ -44,6 +46,45 @@ from peaksig.example_workflows import (
     render_example_download,
 )
 from views.reference_colocalization import render_reference_colocalization
+
+
+def _render_reference_annotation_filters(frames, *, database_key, factor):
+    grouping_filter = render_grouping_annotation_filter(
+        frames, key_prefix=f"t1_group_filter::{database_key}", factor_value=factor,
+    )
+
+    has_cancer_annotation = any(find_column(frame, "cancer") for frame in frames)
+    fill_categories = set()
+    for frame in frames:
+        factor_column = find_column(frame, "Factor")
+        if factor_column and factor not in {"ALL Factors", "ATAC"}:
+            frame = frame[frame[factor_column].astype(str) == factor]
+        classification = find_column(frame, "classification")
+        if classification:
+            values = frame[classification].astype("string").str.strip()
+            invalid = values.str.lower().isin({"", "none", "unknown", "nan", "na", "null", "-"})
+            fill_categories.update(values.mask(invalid | values.isna(), "Unclassified").dropna())
+
+    cancer_host, fill_host = st.columns(2, gap="small") if has_cancer_annotation and fill_categories else (st, st)
+    cancer_scope = "Both"
+    selected_fill = None
+    if has_cancer_annotation:
+        cancer_scope = cancer_host.selectbox(
+            "Cancer status to keep",
+            options=["Both", "Cancer only", "Non-cancer only"],
+            key=f"t1_cancer_scope::{database_key}",
+            help="Restrict plotted reference tracks by cancer status without rerunning enrichment.",
+        )
+    if fill_categories:
+        fill_options = sorted(fill_categories)
+        selected_fill = fill_host.multiselect(
+            "Fill categories to keep",
+            options=fill_options,
+            default=fill_options,
+            key=f"t1_fill_categories::{database_key}::{factor}",
+            help="Filter tracks by the classification used to fill sample points.",
+        )
+    return grouping_filter, cancer_scope, selected_fill
 
 
 def render_tab1(tab_container, show_header=True):
@@ -194,6 +235,7 @@ def render_tab1(tab_container, show_header=True):
             if not uploaded_files:
                 st.warning("Please upload at least one query BED file before submitting.")
             else:
+                usage_run = UsageRun("region_enrichment")
                 try:
                     start_time = time.time()
                     pbar = st.progress(0, text=f"Initializing analysis across {len(uploaded_files)} sample(s)...")
@@ -241,10 +283,13 @@ def render_tab1(tab_container, show_header=True):
 
                     pbar.progress(100, text="Finalizing results...")
                     pbar.empty()
+                    usage_run.finish(succeeded=True)
 
                 except subprocess.CalledProcessError as e:
+                    usage_run.fail(e)
                     st.error(f"🚨 Rust Backend Crashed!\n\n**Error Code:** {e.returncode}\n**Details:** {e.stderr}")
                 except Exception as e:
+                    usage_run.fail(e)
                     st.error(f"Execution Error: {e}")
 
         if not st.session_state.get('tab1_executed'):
@@ -252,8 +297,6 @@ def render_tab1(tab_container, show_header=True):
 
         # 3. RESULTS DISPLAY & RENDERING
         if st.session_state.get('tab1_executed') and 's_multi_res' in st.session_state:
-            st.info(f"Execution Time: {st.session_state['s_run_time']:.2f} seconds")
-
             results_dict = st.session_state['s_multi_res']
             file_names = list(results_dict.keys())
             active_db_key = st.session_state.get('s_db_active', selected_db_s)
@@ -312,7 +355,7 @@ def render_tab1(tab_container, show_header=True):
                 total_factors_count = len(all_factors_set) if all_factors_set else 1
 
                 # Render the four primary boxplot controls side-by-side.
-                col_g1, col_g2, col_g3, col_g4 = st.columns([1.5, 1.5, 1.2, 1.1])
+                col_g1, col_g2, col_g3, col_g4 = st.columns([1.5, 1.5, 1.2, 1.1], gap="small")
 
                 if not is_atac:
                     configured_factor = active_defaults.get("target_factor")
@@ -408,66 +451,6 @@ def render_tab1(tab_container, show_header=True):
                     database_name=active_db_key,
                 )
 
-                global_group_filter = render_grouping_annotation_filter(
-                    list(results_dict.values()),
-                    key_prefix=f"t1_group_filter::{active_db}",
-                    factor_value=global_sel_factor,
-                )
-                cancer_col, fill_col = st.columns(2)
-
-                has_cancer_annotation = any(
-                    find_column(frame, "cancer") is not None for frame in results_dict.values()
-                )
-                if has_cancer_annotation:
-                    global_cancer_scope = cancer_col.selectbox(
-                        "Cancer status to keep",
-                        options=["Both", "Cancer only", "Non-cancer only"],
-                        index=0,
-                        key=f"t1_cancer_scope::{active_db}",
-                        help="Restrict plotted reference tracks by their cancer annotation without changing the completed enrichment calculation.",
-                    )
-
-                fill_categories = set()
-                for fill_frame in results_dict.values():
-                    filtered_frame = fill_frame
-                    factor_column = find_column(filtered_frame, "Factor")
-                    if (
-                        factor_column
-                        and global_sel_factor not in {"ALL Factors", "ATAC"}
-                    ):
-                        filtered_frame = filtered_frame[
-                            filtered_frame[factor_column].astype(str) == global_sel_factor
-                        ]
-                    classification_column = find_column(filtered_frame, "classification")
-                    if classification_column:
-                        normalized_fill = filtered_frame[classification_column].astype("string").str.strip()
-                        invalid_fill = normalized_fill.str.lower().isin(
-                            {"", "none", "unknown", "nan", "na", "null", "-"}
-                        )
-                        normalized_fill = normalized_fill.mask(
-                            invalid_fill | normalized_fill.isna(), "Unclassified"
-                        )
-                        fill_categories.update(normalized_fill.dropna().tolist())
-                if fill_categories:
-                    fill_options = sorted(fill_categories)
-                    global_selected_fill_categories = fill_col.multiselect(
-                        "Fill categories to keep",
-                        options=fill_options,
-                        default=fill_options,
-                        key=f"t1_fill_categories::{active_db}::{global_sel_factor}",
-                        help="Filter tracks by the classification used to fill sample points.",
-                    )
-
-                # If Dot Plot Matrix is active, expose the dot size metric globally as well
-                if global_sel_group != "None (General Enrichment)" and global_sel_factor == "ALL Factors":
-                    global_dot_size_metric = st.radio(
-                        "Dot Size Represents:",
-                        options=["Enrichment Score", "Number of Database Tracks"],
-                        horizontal=True,
-                        key="t1_global_dot_metric_ctrl",
-                        help="Scale dots either by enrichment strength or by the number of contributing reference tracks.",
-                    )
-
             else:
                 # Non-ENCODE global control for number of factors
                 all_candidate_labels = set()
@@ -499,10 +482,30 @@ def render_tab1(tab_container, show_header=True):
                     database_name=active_db_key,
                 )
 
-            plot_metric_s, metric_col = render_boxplot_controls(
-                key_prefix="s_boxplot",
-                metric_key="s_metric",
+            dot_size_key = (
+                "t1_global_dot_metric_ctrl"
+                if global_sel_group != "None (General Enrichment)" and global_sel_factor == "ALL Factors"
+                else None
             )
+            filter_panel, plot_col = create_refinement_panels(
+                key_prefix="t1", show_annotation_filters=has_factor_metadata,
+            )
+            if filter_panel is not None:
+                with filter_panel:
+                    global_group_filter, global_cancer_scope, global_selected_fill_categories = (
+                        _render_reference_annotation_filters(
+                            list(results_dict.values()), database_key=active_db, factor=global_sel_factor,
+                        )
+                    )
+            with plot_col:
+                plot_metric_s, metric_col = render_boxplot_controls(
+                    key_prefix="s_boxplot",
+                    metric_key="s_metric",
+                    expander_key="t1_plot_settings",
+                    dot_size_key=dot_size_key,
+                )
+            if dot_size_key:
+                global_dot_size_metric = st.session_state[dot_size_key]
 
             # -----------------------------------------------------------------
             # SAMPLE TABS (PER BED FILE)
@@ -894,6 +897,9 @@ def render_tab1(tab_container, show_header=True):
                                     key_prefix=f"t1_nonencode_plot_{tab_idx}_download",
                                 )
 
+                        time_scope = " (all query files)" if len(file_names) > 1 else ""
+                        st.caption(f"Execution time{time_scope}: {st.session_state['s_run_time']:.2f} seconds")
+
                         render_reference_colocalization(
                             key_prefix=f"s_coloc_{tab_idx}",
                             current_input=fname,
@@ -920,7 +926,7 @@ def render_tab1(tab_container, show_header=True):
                                 enrichment_display_formatters(reference_table),
                                 na_rep="-"
                             ),
-                            use_container_width=True
+                            width="stretch"
                         )
 
                     except Exception as e:
@@ -941,5 +947,5 @@ def render_tab1(tab_container, show_header=True):
                     "PeakSig_All_Single_Sample_Tables.csv",
                     "text/csv",
                     key="t1_download_all_tables",
-                    use_container_width=True,
+                    width="stretch",
                 )

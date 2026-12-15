@@ -23,16 +23,15 @@ from peaksig.ui_grouping import (
     add_bordered_boxplot_points,
     categorical_plot_height,
     is_single_observation_reference,
-    render_factor_grouping_controls,
+    render_cluster_enrichment_refinement,
     render_responsive_plotly_chart,
 )
 from peaksig.clustering import finite_correlation_sample_order
 from peaksig.heatmap_rendering import render_adaptive_heatmap
 from peaksig.heatmap_display import add_row_group_gaps, top_annotation_colors
+from peaksig.plot_styling import apply_black_plot_text
 from peaksig.ui_shell import (
     persistent_file_uploader,
-    render_boxplot_controls,
-    render_minimum_boxplot_samples,
     render_reference_filters,
     render_sample_display_options,
     render_plotly_figure_downloads,
@@ -53,6 +52,7 @@ except ImportError:
 
 from config import db_config
 from peaksig.ui_databases import render_database_selector
+from peaksig.usage_metrics import UsageRun
 from utils import (
     build_enrichment_output,
     build_enrichment_display_table,
@@ -65,6 +65,13 @@ from utils import (
     merge_track_metadata,
     enrichment_display_formatters,
 )
+
+
+PSEUDOBULK_HEATMAP_COLUMN_FONT_SIZE = 16
+PSEUDOBULK_HEATMAP_TITLE_FONT_SIZE = 20
+PSEUDOBULK_HEATMAP_LEGEND_FONT_SIZE = 14
+PSEUDOBULK_HEATMAP_LEGEND_TITLE_FONT_SIZE = 15
+PSEUDOBULK_HEATMAP_LEGEND_MARKER_SIZE = 12
 
 
 def choose_cutoff_py(values: np.ndarray, method: str = "percentile", fixed_val: float = None,
@@ -130,7 +137,7 @@ def render_tab4(tab_container, show_header=True):
         step_title_col, example_col, download_col = st.columns(
             [3.4, 1, 1.15], vertical_alignment="center"
         )
-        step_title_col.subheader("📥 Step 1: Ingest Signal Matrix & Sample Metadata")
+        step_title_col.subheader("📥 Step 1: Load Signal Matrix")
         example_col.button(
             "🧪 Run example",
             key="pb_example_btn",
@@ -204,27 +211,26 @@ def render_tab4(tab_container, show_header=True):
         uploaded_file = persistent_file_uploader(
             "Upload Continuous Count/Signal Matrix (TSV, CSV, or .GZ)",
             type=["tsv", "csv", "txt", "gz"],
+            show_restored_file_names=False,
             key="pb_pure_cont_in"
         )
 
-        annotation_col_pb, display_col_pb = st.columns(2, vertical_alignment="top")
-        with annotation_col_pb:
-            st.markdown("##### 📑 Optional: Sample Annotation & Metadata Table")
-            meta_file = persistent_file_uploader(
-                "Upload Annotation Table (CSV/TSV with Sample ID, Cohort/Group, Display Label)",
-                type=["tsv", "csv", "txt"],
-                key="pb_meta_upload",
-                help="Row identifiers or first column must match your signal matrix column names."
-            )
-        with display_col_pb:
-            st.markdown("##### 🏷️ Sample Display & Annotation Options")
-            sample_display_host_pb = st.container()
+        with st.expander("Sample labels & metadata (optional)", key="pb_sample_options"):
+            annotation_col_pb, sample_display_host_pb = st.columns([1, 1.7], gap="small")
+            with annotation_col_pb:
+                meta_file = persistent_file_uploader(
+                    "Sample metadata (CSV/TSV)",
+                    type=["tsv", "csv", "txt"],
+                    show_restored_file_names=False,
+                    key="pb_meta_upload",
+                    help="Include a sample ID matching the matrix columns and optional cohort or display label. Load the matrix after uploading the file.",
+                )
 
-        col_b1, col_b2, _ = st.columns([1, 1, 3])
-        submit_load = col_b1.button(
+        action_row_pb = st.container(horizontal=True, gap="small")
+        submit_load = action_row_pb.button(
             "📥 Load Matrix & Metadata", type="primary", key="pb_step1_load_matrix_btn"
         ) or st.session_state.pop("pb_example_pending_load", False)
-        if col_b2.button("🗑️️ Reset", key="pb_reset_btn"):
+        if action_row_pb.button("🗑️️ Reset", key="pb_reset_btn"):
             for k in ['pb_cont_mat', 'pb_custom_metadata', 'pb_cluster_df', 'pb_cont_fig',
                       'pb_variance_matrix', 'pb_display_matrix', 'pb_display_groups', 'pb_display_ceiling', 'pb_enrich_res',
                       'pb_step1_done', 'pb_step2_done', 'pb_step3_done', 'pb_step4_done']:
@@ -295,66 +301,52 @@ def render_tab4(tab_container, show_header=True):
         if not st.session_state.get('pb_step1_done'):
             render_runtime_notice()
 
-        if st.session_state.get('pb_step1_done') and st.session_state.get('pb_cont_mat') is not None:
-            mat_cols = list(st.session_state['pb_cont_mat'].columns)
-            raw_meta = st.session_state.get('pb_raw_meta_df')
+        matrix_loaded = st.session_state.get('pb_step1_done') and st.session_state.get('pb_cont_mat') is not None
+        raw_meta = st.session_state.get('pb_raw_meta_df') if matrix_loaded else None
+        if raw_meta is not None:
+            col_m1, col_m2, col_m3 = sample_display_host_pb.columns(3, gap="small")
+            id_col = col_m1.selectbox(
+                "Sample ID",
+                options=list(raw_meta.columns),
+                index=0,
+                key="pb_id_col_choice",
+                help="Select the metadata column whose values match the matrix sample names.",
+            )
 
-            if raw_meta is not None:
-                sample_display_host_pb.info(
-                    "💡 **Metadata file detected.** Configure column associations below:"
-                )
-                id_col = sample_display_host_pb.selectbox(
-                    "Sample ID Column (Matches Matrix Columns)",
-                    options=list(raw_meta.columns),
-                    index=0,
-                    key="pb_id_col_choice",
-                    help="Select the metadata column whose values match the matrix sample names.",
-                )
+            remaining_cols = [c for c in raw_meta.columns if c != id_col]
+            group_col = col_m2.selectbox(
+                "Cohort / group", options=["None (All Samples)"] + remaining_cols,
+                index=1 if remaining_cols else 0, key="pb_grp_col_choice",
+                help="Select the metadata field used for the heatmap's top annotation colors.",
+            )
+            label_col = col_m3.selectbox(
+                "Display label", options=["Sample ID (Keep Matrix ID)"] + remaining_cols, index=0,
+                key="pb_lbl_col_choice",
+                help="Select the metadata field used to label displayed sample columns.",
+            )
 
-                remaining_cols = [c for c in raw_meta.columns if c != id_col]
-                col_m2, col_m3 = sample_display_host_pb.columns(2)
-                group_col = col_m2.selectbox("Cohort / Group (Top Bar)",
-                                             options=["None (All Samples)"] + remaining_cols,
-                                             index=1 if remaining_cols else 0, key="pb_grp_col_choice",
-                                             help="Select the metadata field used for the heatmap's top annotation colors.")
-                label_col = col_m3.selectbox("Display Label (X-axis)",
-                                             options=["Sample ID (Keep Matrix ID)"] + remaining_cols, index=0,
-                                             key="pb_lbl_col_choice",
-                                             help="Select the metadata field used to label displayed sample columns.")
+            m_lookup = raw_meta.copy()
+            m_lookup[id_col] = m_lookup[id_col].astype(str).str.strip()
+            m_lookup.set_index(id_col, inplace=True)
 
-                m_lookup = raw_meta.copy()
-                m_lookup[id_col] = m_lookup[id_col].astype(str).str.strip()
-                m_lookup.set_index(id_col, inplace=True)
-
-                parsed_meta_df = pd.DataFrame(index=m_lookup.index)
-                parsed_meta_df['Group'] = m_lookup[group_col].astype(
-                    str) if group_col != "None (All Samples)" else "All Samples"
-                parsed_meta_df['Display_Label'] = m_lookup[label_col].astype(
-                    str) if label_col != "Sample ID (Keep Matrix ID)" else m_lookup.index.astype(str)
-                st.session_state['pb_custom_metadata'] = parsed_meta_df
-
-            else:
-                st.session_state['pb_custom_metadata'] = None
-                render_sample_display_options(
-                    key_prefix="pb",
-                    container=sample_display_host_pb,
-                    sample_names=mat_cols,
-                    infer_label="Infer Cohort / Group from Matrix Column Names",
-                    infer_help=(
-                        "Extract the first token from each matrix column name as the cohort/group. "
-                        "The uploaded matrix filename is never used for sample inference."
-                    ),
-                )
+            parsed_meta_df = pd.DataFrame(index=m_lookup.index)
+            parsed_meta_df['Group'] = m_lookup[group_col].astype(
+                str) if group_col != "None (All Samples)" else "All Samples"
+            parsed_meta_df['Display_Label'] = m_lookup[label_col].astype(
+                str) if label_col != "Sample ID (Keep Matrix ID)" else m_lookup.index.astype(str)
+            st.session_state['pb_custom_metadata'] = parsed_meta_df
         else:
+            st.session_state['pb_custom_metadata'] = None
             render_sample_display_options(
                 key_prefix="pb",
                 container=sample_display_host_pb,
-                sample_names=["Sample_1"],
-                infer_label="Infer Cohort / Group from Matrix Column Names",
+                sample_names=list(st.session_state['pb_cont_mat'].columns) if matrix_loaded else None,
+                infer_label="Infer cohort from column names",
                 infer_help=(
-                    "After loading, extract the first token from each matrix column name as the "
-                    "cohort/group. The uploaded matrix filename is never used."
+                    "Use the first token of each matrix column name as the cohort. "
+                    "The uploaded filename is not used."
                 ),
+                compact=True,
             )
 
         render_example_banner("pb_example_id")
@@ -364,7 +356,6 @@ def render_tab4(tab_container, show_header=True):
         # ---------------------------------------------------------------------
         if st.session_state.get('pb_step1_done') and st.session_state.get('pb_cont_mat') is not None:
             mat = st.session_state['pb_cont_mat']
-            st.divider()
             st.subheader("📈 Step 2: Dynamic Signal & Variance Filtering")
 
             col_qc1, col_qc2 = st.columns(2)
@@ -384,7 +375,7 @@ def render_tab4(tab_container, show_header=True):
                                               percentile=sig_pct)
                 fig_sig = plot_filter_distribution_plotly(sig_values, sig_cutoff, "Low-Signal Peak Filtering",
                                                           f"{sig_metric.capitalize()} Signal across samples")
-                st.plotly_chart(fig_sig, use_container_width=True)
+                st.plotly_chart(apply_black_plot_text(fig_sig), width="stretch")
 
             with col_qc2:
                 st.markdown("#### Low-Variance Filter")
@@ -407,7 +398,7 @@ def render_tab4(tab_container, show_header=True):
                                               percentile=var_pct)
                 fig_var = plot_filter_distribution_plotly(var_values, var_cutoff, "Low-Variance Peak Filtering",
                                                           f"Row {var_metric.upper()}")
-                st.plotly_chart(fig_var, use_container_width=True)
+                st.plotly_chart(apply_black_plot_text(fig_var), width="stretch")
 
             col_f1, col_f2 = st.columns(2)
             min_samp_above = col_f1.number_input("Min Samples Above Signal Cutoff", 1, mat.shape[1], 1,
@@ -587,7 +578,10 @@ def render_tab4(tab_container, show_header=True):
                 key="pb_run_cont_btn",
             ) or st.session_state.pop("pb_example_pending_cluster", False)
             if run_clustering_pb:
-                with st.spinner(f"Executing {selected_method} on all {mat_filtered.shape[1]} samples..."):
+                with (
+                    st.spinner(f"Executing {selected_method} on all {mat_filtered.shape[1]} samples..."),
+                    UsageRun("pseudobulk"),
+                ):
                     mat_active = mat_filtered.copy()
                     active_cols = list(mat_active.columns)
 
@@ -848,11 +842,21 @@ def render_tab4(tab_container, show_header=True):
                         zmax=max_log2_ceiling,  # High signal: Red
                         customdata=grid_customdata,
                         colorbar=dict(
-                            title=dict(text="Signal log2", side="top", font=dict(size=10, color="#111111")),
+                            title=dict(
+                                text="Signal log2",
+                                side="top",
+                                font=dict(
+                                    size=PSEUDOBULK_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                                    color="#111111",
+                                ),
+                            ),
                             lenmode="fraction", len=0.28, thickness=12,
                             yanchor="top", y=1.0, x=1.02, xanchor="left",
                             outlinewidth=1, outlinecolor="#CBD5E1",
-                            tickfont=dict(color="#111111", size=9)
+                            tickfont=dict(
+                                color="#111111",
+                                size=PSEUDOBULK_HEATMAP_LEGEND_FONT_SIZE,
+                            )
                         ),
                         hovertemplate=(
                             "<b>Sample:</b> %{customdata[0]}<br><b>Group:</b> %{customdata[1]}"
@@ -891,9 +895,17 @@ def render_tab4(tab_container, show_header=True):
                     for i, g_val in enumerate(unique_groups):
                         fig_log2.add_trace(go.Scatter(
                             x=[None], y=[None], mode='markers',
-                            marker=dict(size=10, symbol='square', color=group_hex[i]),
+                            marker=dict(
+                                size=PSEUDOBULK_HEATMAP_LEGEND_MARKER_SIZE,
+                                symbol='square',
+                                color=group_hex[i],
+                            ),
                             name=g_val, legendgroup="Group",
-                            legendgrouptitle_text="Group", legendgrouptitle_font=dict(color="#111111", size=11),
+                            legendgrouptitle_text="Group",
+                            legendgrouptitle_font=dict(
+                                color="#111111",
+                                size=PSEUDOBULK_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                            ),
                             showlegend=True
                         ))
 
@@ -901,10 +913,17 @@ def render_tab4(tab_container, show_header=True):
                         label_name = f"Cluster {c_val}" if c_val != 0 else "Cluster 0 (Noise/Pruned)"
                         fig_log2.add_trace(go.Scatter(
                             x=[None], y=[None], mode='markers',
-                            marker=dict(size=10, symbol='square', color=cluster_hex_map[c_val]),
+                            marker=dict(
+                                size=PSEUDOBULK_HEATMAP_LEGEND_MARKER_SIZE,
+                                symbol='square',
+                                color=cluster_hex_map[c_val],
+                            ),
                             name=label_name, legendgroup="Clusters",
                             legendgrouptitle_text="Clusters" if c_val == unique_clusters[0] else None,
-                            legendgrouptitle_font=dict(color="#111111", size=11) if c_val == unique_clusters[0] else None,
+                            legendgrouptitle_font=dict(
+                                color="#111111",
+                                size=PSEUDOBULK_HEATMAP_LEGEND_TITLE_FONT_SIZE,
+                            ) if c_val == unique_clusters[0] else None,
                             showlegend=True
                         ))
 
@@ -921,7 +940,10 @@ def render_tab4(tab_container, show_header=True):
                     fig_log2.update_layout(
                         title=dict(
                             text=f"Continuous Regulatory Landscape — {method_info} ({len(ordered_log2):,} Peaks)",
-                            font=dict(color="#111111", size=14)
+                            font=dict(
+                                color="#111111",
+                                size=PSEUDOBULK_HEATMAP_TITLE_FONT_SIZE,
+                            )
                         ),
                         xaxis1=dict(showticklabels=False, showgrid=False, zeroline=False),
                         xaxis2=dict(showticklabels=False, showgrid=False, zeroline=False),
@@ -933,7 +955,10 @@ def render_tab4(tab_container, show_header=True):
                             tickvals=x_coords,
                             ticktext=truncated_x_ticks,
                             showticklabels=n_cols <= 25,
-                            tickfont=dict(color="#222222", size=9.5)
+                            tickfont=dict(
+                                color="#222222",
+                                size=PSEUDOBULK_HEATMAP_COLUMN_FONT_SIZE,
+                            )
                         ),
                         yaxis1=dict(showticklabels=False, showgrid=False, zeroline=False),
                         yaxis2=dict(showticklabels=False, showgrid=False, zeroline=False),
@@ -946,7 +971,10 @@ def render_tab4(tab_container, show_header=True):
                         template="plotly_white", paper_bgcolor='white', plot_bgcolor='white',
                         legend=dict(
                             y=0.65, x=1.02, yanchor="top", xanchor="left",
-                            font=dict(size=10, color="#222222"),
+                            font=dict(
+                                size=PSEUDOBULK_HEATMAP_LEGEND_FONT_SIZE,
+                                color="#222222",
+                            ),
                             bgcolor="rgba(255, 255, 255, 0.95)",
                             bordercolor="#E0E0E0", borderwidth=1
                         )
@@ -971,16 +999,16 @@ def render_tab4(tab_container, show_header=True):
                 st.session_state['pb_cont_fig'],
                 key="pb_primary_heatmap",
             )
+            figure_export_col, col_ex1, col_ex2 = st.columns(3)
             render_plotly_figure_downloads(
                 st.session_state['pb_cont_fig'],
                 file_stem="PeakSig_Pseudobulk_Continuous_Heatmap",
                 key_prefix="pb_cont_heatmap_download",
                 width=1400,
                 height=750,
+                container=figure_export_col,
             )
 
-            st.markdown("#### 📦 Export Discovered Clusters & Variable Matrix")
-            col_ex1, col_ex2 = st.columns(2)
             cluster_df = st.session_state['pb_cluster_df']
             var_mat = st.session_state['pb_variance_matrix']
 
@@ -1230,35 +1258,12 @@ def render_tab4(tab_container, show_header=True):
                     st.session_state.get('pb_active_enrich_db', sel_db_pb)
                 )
                 st.markdown("#### Refine factor and sample annotations")
-                res_df, plot_label, enrichment_group_selection_pb = render_factor_grouping_controls(
-                    res_df,
-                    key_prefix="pb_step4_detail",
+                (res_df, plot_label, enrichment_group_selection_pb, top_groups_pb,
+                 min_box_samples_pb, primary_enrich_metric, metric_column) = render_cluster_enrichment_refinement(
+                    res_df, grouping_key="pb_step4_detail", boxplot_key="pb_boxplot",
+                    top_groups_key="pb_step4_top_groups_v2", metric_key="pb_primary_metric_choice",
                     default_label=st.session_state.get('pb_cached_plot_label', 'track_name'),
                     database_name=st.session_state.get('pb_active_enrich_db', sel_db_pb),
-                    prefer_broad_organ="ENCODE" in str(
-                        st.session_state.get('pb_active_enrich_db', sel_db_pb)
-                    ).upper(),
-                    return_selection=True,
-                )
-                top_col_pb, min_col_pb, _ = st.columns([1.2, 1.2, 1.6])
-                top_groups_pb = top_col_pb.number_input(
-                    "Top Factors/Groups",
-                    min_value=1,
-                    max_value=500,
-                    value=25,
-                    step=1,
-                    key="pb_step4_top_groups_v2",
-                    help=("Limits only the number of ranked categories displayed. Every track in each "
-                          "displayed category is retained in its boxplot."),
-                )
-                min_box_samples_pb = render_minimum_boxplot_samples(
-                    key_prefix="pb_boxplot",
-                    container=min_col_pb,
-                    database_name=st.session_state.get('pb_active_enrich_db', sel_db_pb),
-                )
-                primary_enrich_metric, metric_column = render_boxplot_controls(
-                    key_prefix="pb_boxplot",
-                    metric_key="pb_primary_metric_choice",
                 )
 
                 if not res_df.empty:
@@ -1361,7 +1366,7 @@ def render_tab4(tab_container, show_header=True):
                         st.markdown("**Click a column header to re-sort rows across all panels:**")
                         header_cols = st.columns([1.5] + [1.0] * len(enriched_cluster_ids))
 
-                        if header_cols[0].button("🌐 Global", key="pb_btn_sort_global", use_container_width=True):
+                        if header_cols[0].button("🌐 Global", key="pb_btn_sort_global", width="stretch"):
                             if st.session_state[sort_key] == "Global":
                                 st.session_state[asc_key] = not st.session_state[asc_key]
                             else:
@@ -1373,7 +1378,7 @@ def render_tab4(tab_container, show_header=True):
                             arrow = "▲" if (st.session_state[sort_key] == cid and is_asc) else (
                                 "▼" if st.session_state[sort_key] == cid else "⇅")
                             if header_cols[idx].button(f"C{cid} {arrow}", key=f"pb_btn_sort_{cid}",
-                                                       use_container_width=True):
+                                                       width="stretch"):
                                 if st.session_state[sort_key] == cid:
                                     st.session_state[asc_key] = not st.session_state[asc_key]
                                 else:
@@ -1648,14 +1653,15 @@ def render_tab4(tab_container, show_header=True):
                             )
 
                             # --- INDIVIDUAL CLUSTER DOWNLOADS: SVG & TABLES ---
+                            figure_col_p, col_p_dl2, col_p_dl3 = st.columns(3)
                             render_plotly_figure_downloads(
                                 fig_c,
                                 file_stem=f"PeakSig_Cluster_{cid}_Profile",
                                 key_prefix=f"pb_cluster_{cid}_profile",
                                 width=1200,
                                 height=chart_height + 80,
+                                container=figure_col_p,
                             )
-                            col_p_dl2, col_p_dl3 = st.columns(2)
                             col_p_dl2.download_button(
                                 label=f"📋 Download Cluster {cid} Factors (.CSV)",
                                 data=build_enrichment_output(
@@ -1681,7 +1687,7 @@ def render_tab4(tab_container, show_header=True):
                                 "PeakSig_All_Pseudobulk_Cluster_Tables.csv",
                                 "text/csv",
                                 key=f"pb_dl_all_tables_{cid}",
-                                use_container_width=True,
+                                width="stretch",
                             )
 
                 # Keep focused validation outside the overview/cluster tabs so it is
@@ -1707,6 +1713,7 @@ def render_tab4(tab_container, show_header=True):
                         continuous_source=True,
                         continuous_ceiling=st.session_state.get("pb_display_ceiling"),
                         enrichment_group_filter=enrichment_group_selection_pb,
+                        column_label_font_size=PSEUDOBULK_HEATMAP_COLUMN_FONT_SIZE,
                     )
                 elif focused_clusters_pb is not None:
                     st.info(
@@ -1736,13 +1743,13 @@ def render_tab4(tab_container, show_header=True):
                     file_name="PeakSig_Cont_All_Track_Records.csv",
                     mime="text/csv",
                     key="pb_dl_all_records_csv",
-                    use_container_width=True,
+                    width="stretch",
                 )
                 st.dataframe(
                     display_table.head(1000).style.format(
                         enrichment_display_formatters(display_table),
                         na_rep="-",
                     ),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )

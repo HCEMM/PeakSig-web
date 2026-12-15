@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 from typing import Mapping
 import zipfile
 
@@ -12,9 +13,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 from plotly.subplots import make_subplots
 from peaksig.heatmap_display import add_row_group_gaps, top_annotation_colors
 from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 from sklearn.cluster import KMeans
 import streamlit as st
@@ -35,10 +39,16 @@ from peaksig.heatmap_rendering import (
     STATIC_HEATMAP_CELL_THRESHOLD,
     STATIC_HEATMAP_WARNING,
 )
+from peaksig.plot_styling import apply_black_plot_text
 from peaksig.ui_shell import render_plotly_figure_downloads
 
 
 _INVALID_LABELS = {"", "none", "unknown", "nan", "na", "null", "-", "unannotated"}
+COLOCALIZATION_COLUMN_LABEL_FONT_SIZE = 16
+CLUSTER_LEGEND_FONT_SIZE = 14
+REFERENCE_COLOC_STATIC_ROW_THRESHOLD = 15_000
+REFERENCE_COLOC_DTC_FIT_LIMIT = 5_000
+_LOG = logging.getLogger(__name__)
 
 
 def _cluster_bed_archive(matrix: pd.DataFrame, labels: np.ndarray) -> bytes:
@@ -132,21 +142,12 @@ def _normalise_bed_coordinates(content: bytes) -> tuple[list[str], bytes]:
     return loci, "".join(lines).encode("utf-8")
 
 
-def _evenly_subset_loci(
-    loci: list[str],
-    normalized_bed: bytes,
-    maximum: int,
-) -> tuple[list[str], bytes]:
-    if len(loci) <= maximum:
-        return loci, normalized_bed
-    lines = normalized_bed.decode("utf-8").splitlines()
-    positions = np.linspace(0, len(loci) - 1, num=int(maximum), dtype=int)
-    chosen_loci = [loci[position] for position in positions]
-    chosen_bed = "".join(f"{lines[position]}\n" for position in positions).encode("utf-8")
-    return chosen_loci, chosen_bed
+def _use_static_colocalization_heatmap(matrix: pd.DataFrame) -> bool:
+    return (len(matrix) > REFERENCE_COLOC_STATIC_ROW_THRESHOLD
+            or matrix.size > STATIC_HEATMAP_CELL_THRESHOLD)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, scope="session", max_entries=1)
 def _selected_track_matrix(
     database_path: str,
     bed_bytes: bytes,
@@ -238,9 +239,16 @@ def _cluster_rows(
     if method == "Pattern ordering (no groups)" or row_count < 2:
         return np.ones(row_count, dtype=int), _pattern_order(values)
 
-    unique_count = len(np.unique(values, axis=0))
+    fit_positions = None
+    fit_values = values
+    if method == "Dynamic Tree Cut (DTC)" and row_count > REFERENCE_COLOC_DTC_FIT_LIMIT:
+        fit_positions = np.linspace(0, row_count - 1, num=REFERENCE_COLOC_DTC_FIT_LIMIT, dtype=int)
+        fit_values = values[fit_positions]
+
+    unique_count = len(np.unique(fit_values, axis=0))
     if unique_count < 2:
-        return np.ones(row_count, dtype=int), np.arange(row_count, dtype=int)
+        order = np.arange(row_count, dtype=int) if fit_positions is None else _pattern_order(values)
+        return np.ones(row_count, dtype=int), order
 
     if method == "K-Means":
         cluster_count = max(2, min(int(k), row_count, unique_count))
@@ -250,10 +258,10 @@ def _cluster_rows(
             n_init=25,
         ).fit_predict(values) + 1
     else:
-        links = linkage(values, method=linkage_method)
+        links = linkage(fit_values, method=linkage_method)
         maximum_distance = float(links[:, 2].max()) if len(links) else 0.0
         if maximum_distance <= 0:
-            raw_labels = np.ones(row_count, dtype=int)
+            raw_labels = np.ones(len(fit_values), dtype=int)
         else:
             raw_labels = fcluster(
                 links,
@@ -266,14 +274,20 @@ def _cluster_rows(
         if not valid:
             valid = counts.head(min(2, len(counts))).index.tolist()
         if valid and len(valid) < len(counts):
-            centroids = np.vstack([values[raw_labels == label].mean(axis=0) for label in valid])
+            centroids = np.vstack([fit_values[raw_labels == label].mean(axis=0) for label in valid])
             reassigned = raw_labels.copy()
             for position, label in enumerate(raw_labels):
                 if label not in valid:
                     reassigned[position] = valid[
-                        int(np.argmin(np.linalg.norm(centroids - values[position], axis=1)))
+                        int(np.argmin(np.linalg.norm(centroids - fit_values[position], axis=1)))
                     ]
             raw_labels = reassigned
+        if fit_positions is not None:
+            fit_labels = raw_labels
+            cluster_ids = np.unique(fit_labels)
+            centroids = np.vstack([fit_values[fit_labels == label].mean(axis=0) for label in cluster_ids])
+            raw_labels = cluster_ids[cKDTree(centroids).query(values)[1]]
+            raw_labels[fit_positions] = fit_labels
 
     # Present groups from the strongest overall co-localization signal to the
     # weakest, independent of the arbitrary labels returned by the algorithm.
@@ -336,7 +350,10 @@ def _co_localization_figure(
         cols=2 if show_groups else 1,
         column_widths=[0.035, 0.965] if show_groups else [1.0],
         row_heights=[0.045, 0.955] if show_column_annotation else [1.0],
-        shared_yaxes=False,
+        # Keep the cluster strip and the main matrix on the same interactive
+        # row range. Plotly then applies box-zoom, wheel-zoom and autorange to
+        # both panels instead of leaving the left annotation at full height.
+        shared_yaxes="rows",
         horizontal_spacing=0.012,
         vertical_spacing=0.012,
     )
@@ -471,7 +488,7 @@ def _co_localization_figure(
     figure.update_xaxes(
         side="bottom" if show_column_annotation else "top",
         tickangle=-25 if annotation_overlap else -35,
-        tickfont=dict(size=9 if annotation_overlap else 7),
+        tickfont=dict(size=COLOCALIZATION_COLUMN_LABEL_FONT_SIZE),
         showticklabels=matrix.shape[1] <= 25,
         showline=False,
         mirror=False,
@@ -528,13 +545,13 @@ def _co_localization_static_png(
     *,
     width_pixels: int = 1600,
     height_pixels: int = 850,
-) -> bytes:
+) -> tuple[bytes, bool]:
     """Render the reference co-localization landscape as one compact PNG.
 
     Unlike a Plotly heatmap, this sends only raster pixels to the browser and
     never duplicates locus/factor strings in a per-cell hover payload.
     """
-    values = matrix.to_numpy(dtype=np.float32, copy=False)
+    values = matrix.to_numpy(copy=False)
     group_values = np.asarray(labels, dtype=int)
     show_groups = method != "Pattern ordering (no groups)"
     column_groups = list(matrix.attrs.get("column_groups", []))
@@ -545,11 +562,12 @@ def _co_localization_static_png(
     show_annotation_legend = show_column_annotation and not annotation_overlap
 
     dpi = 160
-    figure = plt.figure(
+    figure = Figure(
         figsize=(width_pixels / dpi, height_pixels / dpi),
         dpi=dpi,
         facecolor="white",
     )
+    FigureCanvasAgg(figure)
     row_heights = [0.055, 0.945] if show_column_annotation else [1.0]
     # Reserve a dedicated grid column for the color bar. If colorbar() is
     # attached directly to the heatmap axis, Matplotlib shrinks only that axis
@@ -566,6 +584,12 @@ def _co_localization_static_png(
     matrix_row = 1 if show_column_annotation else 0
     heatmap_column = 1 if show_groups else 0
     colorbar_column = len(column_widths) - 1
+    figure.subplots_adjust(
+        left=0.035,
+        right=0.94,
+        top=0.96,
+        bottom=0.22 if show_annotation_legend else 0.16 if matrix.shape[1] <= 25 else 0.06,
+    )
 
     category_names: list[str] = []
     category_colors: list[str] = []
@@ -593,15 +617,27 @@ def _co_localization_static_png(
         "peaksig_overlap",
         [(0.0, "#FFFFFF"), (0.35, "#9ECAE1"), (1.0, "#08519C")],
     )
-    image = heatmap_axis.imshow(
-        values,
-        aspect="auto",
-        interpolation="nearest",
-        cmap=overlap_cmap,
-        vmin=0,
-        vmax=100,
-        rasterized=True,
-    )
+    norm = matplotlib.colors.Normalize(vmin=0, vmax=100)
+    used_tilesig = False
+    try:
+        from peaksig.tilesig_heatmap import draw_tilesig_panel
+
+        draw_tilesig_panel(heatmap_axis, values, overlap_cmap, norm)
+        used_tilesig = True
+    except ImportError:
+        pass  # TileSig is an optional dependency.
+    except Exception:
+        _LOG.warning("TileSig could not render the reference co-localization heatmap; using the static fallback.")
+        heatmap_axis.clear()
+    if not used_tilesig:
+        n_rows, n_cols = values.shape
+        pixels = max(1, round(heatmap_axis.bbox.height))
+        n_preview_rows = min(n_rows, pixels)
+        preview_rows = ((np.arange(n_preview_rows) + 0.5) * n_rows / n_preview_rows).astype(np.intp)
+        heatmap_axis.imshow(
+            values[preview_rows], extent=(-0.5, n_cols - 0.5, n_rows - 0.5, -0.5),
+            aspect="auto", interpolation="nearest", cmap=overlap_cmap, norm=norm,
+        )
     heatmap_axis.set_yticks([])
     heatmap_axis.set_ylabel("")
     for spine in heatmap_axis.spines.values():
@@ -612,7 +648,9 @@ def _co_localization_static_png(
         heatmap_axis.set_xticklabels(
             matrix.columns.astype(str),
             rotation=25 if show_column_annotation else 35,
+            rotation_mode="anchor",
             ha="right" if show_column_annotation else "left",
+            va="top" if show_column_annotation else "bottom",
             fontsize=7 if not annotation_overlap else 8,
         )
         heatmap_axis.tick_params(
@@ -654,8 +692,8 @@ def _co_localization_static_png(
                 cluster_axis.axhline(boundary, color="white", linewidth=1.1)
 
     colorbar_axis = figure.add_subplot(grid[matrix_row, colorbar_column])
-    colorbar = figure.colorbar(image, cax=colorbar_axis)
-    colorbar.set_label("Track overlap (%)", fontsize=8)
+    colorbar = figure.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=overlap_cmap), cax=colorbar_axis)
+    colorbar.set_label("Track overlap (%)", fontsize=8, fontweight="bold")
     colorbar.ax.tick_params(labelsize=7, length=2)
     colorbar.outline.set_linewidth(0.5)
 
@@ -675,12 +713,6 @@ def _co_localization_static_png(
             title_fontsize=8,
         )
 
-    figure.subplots_adjust(
-        left=0.035,
-        right=0.94,
-        top=0.96,
-        bottom=0.22 if show_annotation_legend else 0.16 if matrix.shape[1] <= 25 else 0.06,
-    )
     output = io.BytesIO()
     figure.savefig(
         output,
@@ -690,8 +722,7 @@ def _co_localization_static_png(
         bbox_inches="tight",
         pad_inches=0.08,
     )
-    plt.close(figure)
-    return output.getvalue()
+    return output.getvalue(), used_tilesig
 
 
 def _factor_overlap_summary_figure(
@@ -751,7 +782,7 @@ def _factor_overlap_summary_figure(
             y=-0.22,
             yanchor="top",
             title=None,
-            font=dict(size=10),
+            font=dict(size=CLUSTER_LEGEND_FONT_SIZE),
         ),
         template="plotly_white",
     )
@@ -857,7 +888,7 @@ def render_reference_colocalization(
             help=f"Defaults to the five highest median {metric_column} values for the selected input.",
         )
 
-    method_col, parameter_col, limit_col = st.columns([1.35, 1.1, 1.1])
+    method_col, parameter_col = st.columns([1, 2])
     clustering_method = method_col.selectbox(
         "Clustering method",
         options=["K-Means", "Dynamic Tree Cut (DTC)", "Pattern ordering (no groups)"],
@@ -877,7 +908,6 @@ def render_reference_colocalization(
             help="Set the number of locus clusters created by K-means.",
         )
         method_parameters["seed"] = 42
-        maximum_allowed = 20000
     elif clustering_method == "Dynamic Tree Cut (DTC)":
         cut_col, linkage_col, min_size_col = parameter_col.columns(3)
         method_parameters["cut_height"] = cut_col.slider(
@@ -904,24 +934,15 @@ def render_reference_colocalization(
             key=f"{key_prefix}_dtc_min_size",
             help="Clusters smaller than this threshold are reassigned to a larger neighboring cluster.",
         )
-        maximum_allowed = 5000
     else:
         parameter_col.caption("Rows are ordered by their selected-factor overlap pattern.")
-        maximum_allowed = 20000
 
-    loci, normalized_bed = _normalise_bed_coordinates(input_files[selected_input])
-    maximum_for_input = max(1, min(maximum_allowed, len(loci)))
-    maximum_loci = limit_col.number_input(
-        "Maximum loci in heatmap",
-        min_value=1,
-        max_value=maximum_for_input,
-        value=min(15000 if maximum_allowed > 5000 else 5000, maximum_for_input),
-        step=1 if maximum_for_input < 1000 else 1000,
-        key=f"{key_prefix}_max_loci::{clustering_method}::{selected_input}",
-        help=(
-            "If needed, loci are selected at evenly spaced positions through the input file. "
-            "Dynamic Tree Cut is limited to 5,000 loci because linkage memory grows quadratically."
-        ),
+    exclude_zero_overlap = st.checkbox(
+        "Exclude loci with zero overlap",
+        value=True,
+        key=f"{key_prefix}_exclude_zero_overlap",
+        help="Remove loci that have no overlap in any selected factor or annotation category before grouping. "
+             "The filter also applies to the summary and downloads.",
     )
 
     example_run_requested = st.session_state.pop("s_example_pending_coloc", False)
@@ -937,14 +958,14 @@ def render_reference_colocalization(
         tuple(selected_factors),
         scope_signature(annotation_scope),
         clustering_method,
-        int(maximum_loci),
+        exclude_zero_overlap,
         tuple(sorted(method_parameters.items())),
     )
 
     if run_clicked and not selected_factors:
         st.warning("Select at least one factor or label before running co-localization.")
     elif run_clicked:
-        loci, matrix_bed = _evenly_subset_loci(loci, normalized_bed, int(maximum_loci))
+        loci, matrix_bed = _normalise_bed_coordinates(input_files[selected_input])
         selected_set = set(selected_factors)
         scoped_results = apply_factor_annotation_scope(selected_results, annotation_scope)
         if label_column == "track_name":
@@ -973,7 +994,7 @@ def render_reference_colocalization(
                     tuple(selected_factors),
                     track_label_pairs,
                 )
-                ordered_track_matrix = track_matrix.reindex(index=loci).fillna(0)
+                ordered_track_matrix = track_matrix.reindex(index=loci, fill_value=0)
                 if annotation_scope["grouped"]:
                     factor_rows = scoped_results[
                         scoped_results[label_column].astype("string").str.strip().isin(selected_set)
@@ -990,6 +1011,9 @@ def render_reference_colocalization(
                         track_factors,
                         selected_factors,
                     )
+                if exclude_zero_overlap:
+                    nonzero_rows = (factor_matrix.to_numpy(copy=False) > 0).any(axis=1)
+                    factor_matrix = factor_matrix.loc[nonzero_rows]
                 labels, row_order = _cluster_rows(
                     factor_matrix,
                     clustering_method,
@@ -1002,7 +1026,7 @@ def render_reference_colocalization(
                     "signature": requested_signature,
                     "matrix": ordered_matrix,
                     "labels": ordered_labels,
-                    "input_count": len(_normalise_bed_coordinates(input_files[selected_input])[0]),
+                    "input_count": len(loci),
                 }
             except Exception as exc:
                 st.session_state.pop(f"{key_prefix}_result", None)
@@ -1019,10 +1043,12 @@ def render_reference_colocalization(
         st.warning("None of the selected factor tracks overlap the analyzed query loci.")
         return
 
-    if cached["input_count"] > len(ordered_matrix):
-        st.info(
-            f"Displaying an evenly distributed subset of {len(ordered_matrix):,} from "
-            f"{cached['input_count']:,} input loci."
+    if exclude_zero_overlap and (removed_count := cached["input_count"] - len(ordered_matrix)) > 0:
+        st.caption(f"Excluded {removed_count:,} loci with zero overlap across the displayed columns.")
+    if clustering_method == "Dynamic Tree Cut (DTC)" and len(ordered_matrix) > REFERENCE_COLOC_DTC_FIT_LIMIT:
+        st.caption(
+            f"Dynamic Tree Cut fitted {REFERENCE_COLOC_DTC_FIT_LIMIT:,} evenly spaced loci; "
+            "the remaining loci were assigned to the nearest fitted cluster by overlap profile."
         )
     group_count = int(len(np.unique(ordered_labels)))
     st.caption(
@@ -1030,13 +1056,13 @@ def render_reference_colocalization(
         f"{group_count if clustering_method != 'Pattern ordering (no groups)' else 0} clusters"
     )
     heatmap_column, summary_column = st.columns(2, gap="large")
-    use_static_heatmap = ordered_matrix.size > STATIC_HEATMAP_CELL_THRESHOLD
+    use_static_heatmap = _use_static_colocalization_heatmap(ordered_matrix)
     heatmap_figure = None
     heatmap_png = None
     if use_static_heatmap:
-        heatmap_png = _co_localization_static_png(
-            ordered_matrix, ordered_labels, clustering_method
-        )
+        if "static_heatmap" not in cached:
+            cached["static_heatmap"] = _co_localization_static_png(ordered_matrix, ordered_labels, clustering_method)
+        heatmap_png, used_tilesig = cached["static_heatmap"]
     else:
         heatmap_figure = _co_localization_figure(
             ordered_matrix, ordered_labels, clustering_method
@@ -1057,6 +1083,8 @@ def render_reference_colocalization(
         if use_static_heatmap:
             st.image(heatmap_png, width="stretch")
             st.warning(STATIC_HEATMAP_WARNING)
+            if used_tilesig:
+                st.caption("Static heatmap rendered with TileSig. Download the matrix for exact per-locus values.")
             st.download_button(
                 "🖼️ Download static heatmap (.PNG)",
                 data=heatmap_png,
@@ -1067,7 +1095,7 @@ def render_reference_colocalization(
             )
         else:
             st.plotly_chart(
-                heatmap_figure,
+                apply_black_plot_text(heatmap_figure),
                 width="stretch",
                 key=f"{key_prefix}_heatmap",
             )
@@ -1085,7 +1113,7 @@ def render_reference_colocalization(
             else "#### Factor overlap across clusters"
         )
         st.plotly_chart(
-            summary_figure,
+            apply_black_plot_text(summary_figure),
             width="stretch",
             key=f"{key_prefix}_factor_overlap_summary",
         )
@@ -1097,23 +1125,27 @@ def render_reference_colocalization(
             height=650,
         )
 
-    export = ordered_matrix.copy()
-    export.insert(0, "Cluster", ordered_labels)
-    export.index.name = "Locus"
+    def build_matrix_csv():
+        export = ordered_matrix.copy(deep=False)
+        export.insert(0, "Cluster", ordered_labels)
+        return export.to_csv(index_label="Locus").encode("utf-8")
+
     matrix_download_column, bed_download_column = st.columns(2)
     matrix_download_column.download_button(
         "📥 Download ordered co-localization matrix",
-        data=export.to_csv().encode("utf-8"),
+        data=build_matrix_csv,
         file_name=f"PeakSig_{selected_input}_co_localization.csv",
         mime="text/csv",
         key=f"{key_prefix}_download_matrix",
+        on_click="ignore",
         width="stretch",
     )
     bed_download_column.download_button(
         "📥 Download Cluster BEDs (.ZIP)",
-        data=_cluster_bed_archive(ordered_matrix, ordered_labels),
+        data=lambda: _cluster_bed_archive(ordered_matrix, ordered_labels),
         file_name=f"PeakSig_{selected_input}_co_localization_clusters.zip",
         mime="application/zip",
         key=f"{key_prefix}_download_cluster_beds",
+        on_click="ignore",
         width="stretch",
     )

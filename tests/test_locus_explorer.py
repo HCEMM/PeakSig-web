@@ -5,10 +5,10 @@ import pandas as pd
 import plotly.express as px
 
 from views.tab7_single_locus import (
-    add_locus_mirrored_x_axis,
     build_locus_binding_summary,
     locus_source_columns,
     locus_split_color_map,
+    move_locus_x_axis_to_top,
 )
 
 
@@ -16,12 +16,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class LocusExplorerTests(unittest.TestCase):
-    def test_locus_plots_keep_bottom_axis_and_add_matching_top_axis(self):
+    def test_locus_plots_move_axis_title_and_labels_to_top(self):
         figure = px.bar(pd.DataFrame({"score": [1, 2], "label": ["A", "B"]}), x="score", y="label")
-        figure = add_locus_mirrored_x_axis(figure)
-        self.assertEqual(figure.layout.xaxis.side, "bottom")
-        self.assertEqual(figure.layout.xaxis2.side, "top")
-        self.assertEqual(figure.layout.xaxis2.matches, "x")
+        figure = move_locus_x_axis_to_top(figure)
+        self.assertEqual(figure.layout.xaxis.side, "top")
+        self.assertEqual(figure.layout.xaxis.tickfont.size, 17)
+        self.assertEqual(figure.layout.xaxis.title.font.size, 19)
+        self.assertNotIn("xaxis2", figure.layout)
+        self.assertEqual(figure.layout.yaxis.tickfont.size, 17)
+        self.assertEqual(figure.layout.yaxis.title.font.size, 19)
 
     def test_cancer_split_uses_stable_red_and_blue_colors(self):
         color_map = locus_split_color_map("Cancer status")

@@ -1,13 +1,45 @@
 import unittest
+from pathlib import Path
 
 import pandas as pd
+import plotly.graph_objects as go
 
 from peaksig.motifs import MotifScanResult
 from views.motif_analysis import _select_focused_scan_result
-from views.tab8_gwas import _rank_focused_factors, generate_combined_landscape_with_mini_hm
+from views.tab8_gwas import (
+    _rank_focused_factors,
+    _style_context_distribution_figure,
+    generate_combined_landscape_with_mini_hm,
+)
 
 
 class FocusedMotifLandscapeTests(unittest.TestCase):
+    def test_context_heatmap_typography_is_shared_across_workflows(self):
+        source = Path("views/tab8_gwas.py").read_text(encoding="utf-8")
+
+        self.assertIn("CONTEXT_HEATMAP_COLUMN_FONT_SIZE = 16", source)
+        self.assertIn("CONTEXT_HEATMAP_TITLE_FONT_SIZE = 20", source)
+        self.assertIn("CONTEXT_HEATMAP_LEGEND_FONT_SIZE = 14", source)
+        self.assertIn("CONTEXT_HEATMAP_LEGEND_TITLE_FONT_SIZE = 15", source)
+        self.assertIn("CONTEXT_HEATMAP_LEGEND_MARKER_SIZE = 12", source)
+        self.assertEqual(
+            source.count("column_label_font_size=CONTEXT_HEATMAP_COLUMN_FONT_SIZE"),
+            2,
+        )
+
+    def test_context_distribution_matches_enrichment_typography(self):
+        figure = go.Figure(go.Box(x=[10, 20], y=["A", "B"], orientation="h"))
+        figure.update_layout(title="Accessibility distribution")
+
+        _style_context_distribution_figure(figure)
+
+        self.assertEqual(figure.layout.font.size, 18)
+        self.assertEqual(figure.layout.title.font.size, 20)
+        self.assertEqual(figure.layout.xaxis.tickfont.size, 17)
+        self.assertEqual(figure.layout.xaxis.title.font.size, 19)
+        self.assertEqual(figure.layout.yaxis.tickfont.size, 17)
+        self.assertEqual(figure.layout.yaxis.title.font.size, 19)
+
     @staticmethod
     def scan_result(loci):
         matrix = pd.DataFrame({"MA0001.1": [1] * len(loci)}, index=loci)
