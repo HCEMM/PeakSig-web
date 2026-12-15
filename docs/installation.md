@@ -2,12 +2,14 @@
 
 ## Requirements
 
-- macOS or Linux, with Git;
+- macOS or Linux, with Git and `curl` or `wget` for terminal downloads;
 - either Python 3.12 or [Conda](https://docs.conda.io/projects/conda/en/latest/user-guide/install/index.html), which can install Python 3.12 during setup;
 - Rust 1.85 or newer;
 - around 5–10 GB of free space for the environments, downloads, and index builds.
 
 ## Fresh install from Zenodo
+
+The [README Quick Start](../README.md#quick-start) provides one pasteable command block for a fresh install. To go step by step:
 
 1. Clone the tool and website into a new directory so their checkouts are siblings:
 
@@ -18,7 +20,16 @@
    git clone https://github.com/HCEMM/PeakSig-web.git peaksig_website
    ```
 
-2. From [Databases for PeakSig on Zenodo](https://doi.org/10.5281/zenodo.24687467), download `tcga_atac.zip`, `sclc_cell_line.zip`, `nci_60_cell_line.zip`, and `fetal_lung.zip` into `peaksig-demo/example_database/`. Leave the ZIPs compressed. You do not need the prebuilt BEDXP2 files.
+2. Before running setup, save the four ZIPs from [Databases for PeakSig on Zenodo](https://doi.org/10.5281/zenodo.24687467) into `peaksig-demo/example_database/`. Use your browser, or paste this from `peaksig-demo/` after cloning:
+
+   ```bash
+   for archive in tcga_atac.zip sclc_cell_line.zip nci_60_cell_line.zip fetal_lung.zip; do
+     curl -fL --retry 3 "https://zenodo.org/api/records/24687467/files/${archive}/content" \
+       -o "example_database/${archive}" || break
+   done
+   ```
+
+   If a download fails, rerun it before starting setup. Leave the ZIPs compressed. You do not need the prebuilt BEDXP2 files. The default setup needs all four ZIPs.
 
 3. Build the tool, create the Python environment, and install the four references:
 
@@ -38,6 +49,19 @@
    ```
 
    Try the [SCLC Reference Enrichment example](example-databases.md#recommended-first-test) to check that the app can query the rebuilt indexes.
+
+## TCGA ATAC only with wget
+
+If you only want to test TCGA ATAC, run this from `peaksig_website/` after cloning both repositories. The `--collections tcga_atac` argument tells setup not to look for the other three ZIPs:
+
+```bash
+mkdir -p ../example_database
+wget -O ../example_database/tcga_atac.zip \
+  https://zenodo.org/api/records/24687467/files/tcga_atac.zip/content &&
+  ./setup_example_site.sh --collections tcga_atac
+```
+
+If you downloaded the ZIP through your browser, save it in the same folder and run just the setup command. Then start the app with `./run_example_site.sh --server.address 127.0.0.1` and select **TCGA ATAC** as the reference database.
 
 ## Setup options and updates
 

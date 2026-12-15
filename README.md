@@ -26,17 +26,32 @@ You do not need to download or unpack a prebuilt BEDXP2 file. See [the archive l
 
 ## Quick start
 
-Requirements: Python 3.12 or Conda, Rust 1.85 or newer, and approximately 5–10 GB of free space for environments and generated example indexes.
+Requirements: Git, `curl`, Python 3.12 or Conda, Rust 1.85 or newer, and approximately 5–10 GB of free space. You need access to both GitHub repositories to clone them.
+
+Paste this whole block for a fresh install. It clones both repositories, downloads the four [Zenodo](https://doi.org/10.5281/zenodo.24687467) ZIPs into `peaksig-demo/example_database/`, and only then runs setup.
 
 ```bash
-git clone https://github.com/HCEMM/PeakSig.git peaksig_tool
-git clone https://github.com/HCEMM/PeakSig-web.git peaksig_website
-cd peaksig_website
-./setup_example_site.sh
-./run_example_site.sh --server.address 127.0.0.1
+(
+  set -e
+  mkdir -p peaksig-demo/example_database
+  cd peaksig-demo
+  git clone https://github.com/HCEMM/PeakSig.git peaksig_tool
+  git clone https://github.com/HCEMM/PeakSig-web.git peaksig_website
+
+  for archive in tcga_atac.zip sclc_cell_line.zip nci_60_cell_line.zip fetal_lung.zip; do
+    curl -fL --retry 3 "https://zenodo.org/api/records/24687467/files/${archive}/content" \
+      -o "example_database/${archive}"
+  done
+
+  cd peaksig_website
+  ./setup_example_site.sh
+  ./run_example_site.sh --server.address 127.0.0.1
+)
 ```
 
 Open the Streamlit address shown in the terminal, normally <http://localhost:8501>.
+
+**Already cloned?** Download the four ZIPs with your browser into the `example_database/` folder next to `peaksig_website/` and `peaksig_tool/`. Keep the ZIPs compressed, then rerun `./setup_example_site.sh` from `peaksig_website/`. To use ZIPs you saved elsewhere, set `PEAKSIG_EXAMPLE_DATABASE` to their folder. If you only want one collection, see the [TCGA ATAC-only setup](docs/installation.md#tcga-atac-only-with-wget).
 
 The initial setup:
 
@@ -72,6 +87,8 @@ Pages that require those resources remain visible but show a missing-resource wa
 Some built-in one-click examples require the full ENCODE or Cistrome collections. For a first run with the four demo archives, use the [manual SCLC test](docs/example-databases.md#recommended-first-test).
 
 ## Manual setup
+
+Clone both repositories and download the ZIPs as above before running these commands from `peaksig_website/`.
 
 ```bash
 python3.12 -m venv .venv
