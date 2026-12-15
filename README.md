@@ -26,7 +26,7 @@ You do not need to download or unpack a prebuilt BEDXP2 file. See [the archive l
 
 ## Quick start
 
-Requirements: Python 3.12, Rust 1.85 or newer, and approximately 5–10 GB of temporary/free space for environments and generated example indexes.
+Requirements: Python 3.12 or Conda, Rust 1.85 or newer, and approximately 5–10 GB of free space for environments and generated example indexes.
 
 ```bash
 git clone https://github.com/HCEMM/PeakSig.git peaksig_tool
@@ -40,7 +40,7 @@ Open the Streamlit address shown in the terminal, normally <http://localhost:850
 
 The initial setup:
 
-1. creates a local Python virtual environment;
+1. creates a project-local Python 3.12 environment in `.venv`, using Conda if Python 3.12 is not already available;
 2. installs the pinned website dependencies;
 3. compiles the sibling PeakSig Rust tool;
 4. builds all four hg38 reference indexes using the same 24-chromosome sizes file;
