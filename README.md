@@ -4,6 +4,8 @@
 
 # PeakSig Website
 
+> **Under development.** Features, defaults, and documentation may change.
+
 PeakSig Website is the Streamlit interface for the PeakSig genomic-region enrichment and annotation engine. It provides reference enrichment, gene-centric analysis, locus exploration, multi-sample pattern analysis, pseudobulk profiling, and epigenetic-context workflows.
 
 This repository contains the web application. The Rust overlap engine and BEDXP2 builder are maintained in the [PeakSig command-line repository](https://github.com/HCEMM/PeakSig). The demo references are distributed separately as four BED and metadata archives.
